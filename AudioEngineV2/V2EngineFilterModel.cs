@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using RealisticSoundPlus.Patches;
 using Sandbox.Game.Entities;
@@ -313,21 +314,30 @@ namespace RealisticSoundPlus.AudioEngineV2
                 || TryInvokeGridCoupling(listenerGrid, sourceGrid);
         }
 
+        // Candidate coupling methods, tried in order (first that returns true wins). Kept as reflection so the plugin
+        // tolerates SE versions where some of these don't exist, but the resolution is now cached per grid Type.
+        private static readonly string[] GridCouplingMethodNames = { "IsSameConstructAs", "IsInSameLogicalGroupAs", "IsInSamePhysicalGroupAs" };
+        private static readonly MethodInfo[] EmptyGridCouplingMethods = new MethodInfo[0];
+        private static readonly Dictionary<Type, MethodInfo[]> GridCouplingMethodCache = new Dictionary<Type, MethodInfo[]>();
+
         private static bool TryInvokeGridCoupling(MyCubeGrid left, MyCubeGrid right)
         {
             if (left == null || right == null)
                 return false;
 
-            string[] names = { "IsSameConstructAs", "IsInSameLogicalGroupAs", "IsInSamePhysicalGroupAs" };
-            Type type = left.GetType();
-            for (int i = 0; i < names.Length; i++)
+            // PERF: was calling type.GetMethods() (a full method-array allocation) per candidate per call - and this
+            // runs per engine voice per frame whenever a sound's grid differs from the listener's (docked / near a
+            // base), a steady GC-churn hitch. The candidate MethodInfos are resolved once per grid Type and cached;
+            // behaviour is identical (same three methods, same first-match-wins). Only the per-call scan is removed.
+            MethodInfo[] methods = ResolveGridCouplingMethods(left.GetType(), right.GetType());
+            for (int i = 0; i < methods.Length; i++)
             {
+                MethodInfo method = methods[i];
+                if (method == null)
+                    continue;
+
                 try
                 {
-                    MethodInfo method = FindCompatibleGridMethod(type, names[i], right);
-                    if (method == null)
-                        continue;
-
                     object result = method.Invoke(left, new object[] { right });
                     if (result is bool coupled && coupled)
                         return true;
@@ -340,28 +350,36 @@ namespace RealisticSoundPlus.AudioEngineV2
             return false;
         }
 
-        private static MethodInfo FindCompatibleGridMethod(Type type, string name, MyCubeGrid argument)
+        private static MethodInfo[] ResolveGridCouplingMethods(Type type, Type argumentType)
         {
-            if (type == null || argument == null)
-                return null;
+            if (type == null)
+                return EmptyGridCouplingMethods;
 
-            MethodInfo[] methods = type.GetMethods(InstanceMembers);
-            Type argumentType = argument.GetType();
-            for (int i = 0; i < methods.Length; i++)
+            MethodInfo[] cached;
+            if (GridCouplingMethodCache.TryGetValue(type, out cached))
+                return cached;
+
+            MethodInfo[] all = type.GetMethods(InstanceMembers);
+            MethodInfo[] resolved = new MethodInfo[GridCouplingMethodNames.Length];
+            for (int n = 0; n < GridCouplingMethodNames.Length; n++)
             {
-                MethodInfo method = methods[i];
-                if (!string.Equals(method.Name, name, StringComparison.Ordinal))
-                    continue;
+                for (int i = 0; i < all.Length; i++)
+                {
+                    MethodInfo m = all[i];
+                    if (!string.Equals(m.Name, GridCouplingMethodNames[n], StringComparison.Ordinal))
+                        continue;
 
-                ParameterInfo[] parameters = method.GetParameters();
-                if (parameters.Length != 1)
-                    continue;
-
-                if (parameters[0].ParameterType.IsAssignableFrom(argumentType))
-                    return method;
+                    ParameterInfo[] parameters = m.GetParameters();
+                    if (parameters.Length == 1 && parameters[0].ParameterType.IsAssignableFrom(argumentType))
+                    {
+                        resolved[n] = m;
+                        break;
+                    }
+                }
             }
 
-            return null;
+            GridCouplingMethodCache[type] = resolved;
+            return resolved;
         }
 
         private static object TryReadMember(object instance, string name)
