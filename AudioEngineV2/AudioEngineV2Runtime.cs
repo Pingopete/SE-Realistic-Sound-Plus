@@ -14,6 +14,11 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static readonly TimeSpan CensusInterval = TimeSpan.FromMilliseconds(50);
         private static readonly TimeSpan EmptySourceDiscoveryInterval = TimeSpan.FromMilliseconds(750);
         private static readonly TimeSpan SuppressionBypassLogInterval = TimeSpan.FromSeconds(3);
+        // The block-source reverb maintenance scans every currently-playing voice (CueEnum.ToString + classify per
+        // voice) and was called every frame; throttle it to the same 50ms cadence the player filter uses. The dry/wet
+        // targets it sets are smoothed by the processors, so 20Hz vs per-frame is inaudible, and attach/cleanup land
+        // within 50ms.
+        private static readonly TimeSpan BlockReverbScanInterval = TimeSpan.FromMilliseconds(50);
         private const int MinimumKnownThrustersBeforeGridCensus = 6;
         private static readonly Dictionary<long, V2GridAudioState> GridStates = new Dictionary<long, V2GridAudioState>();
         private static readonly Dictionary<long, MyThrust> KnownThrusters = new Dictionary<long, MyThrust>();
@@ -41,6 +46,7 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static DateTime _lastSuppressionBypassLogUtc = DateTime.MinValue;
         private static DateTime _lastThrusterReportFailureLogUtc = DateTime.MinValue;
         private static DateTime _lastGridAudioFailureLogUtc = DateTime.MinValue;
+        private static DateTime _lastBlockReverbScanUtc = DateTime.MinValue;
         private static long _lastEmptySourceDiscoveryGridId;
         private static int _emitterBindingGeneration;
         private static string _lastEmitterBindingSignature;
@@ -136,8 +142,13 @@ namespace RealisticSoundPlus.AudioEngineV2
             V2PlayerEnvironmentTelemetry.Update(_listener);
             V2PlayerFilterRuntime.Update();
             V2AuxSourceOcclusionTelemetry.Update();
-            V2GlobalReverbRuntime.UpdateBlockDryWetSplit();
-            V2GlobalReverbRuntime.UpdateBlockSourceReverb();
+            DateTime blockReverbNow = DateTime.UtcNow;
+            if (blockReverbNow - _lastBlockReverbScanUtc >= BlockReverbScanInterval)
+            {
+                _lastBlockReverbScanUtc = blockReverbNow;
+                V2GlobalReverbRuntime.UpdateBlockDryWetSplit();
+                V2GlobalReverbRuntime.UpdateBlockSourceReverb();
+            }
             LogListenerTransitionIfChanged(_listener);
             if (_listener.VanillaFallback)
             {
