@@ -59,6 +59,16 @@ namespace RealisticSoundPlus.AudioEngineV2
         // their previous route via the reuse path until a slot frees.
         private static readonly TimeSpan MinAirPathFloodSpacing = TimeSpan.FromMilliseconds(40);
         private static DateTime _lastAirPathFloodUtc = DateTime.MinValue;
+        // Global per-window budget on the EXPENSIVE physics probe (ray + voxel sampling + cell-march), which is
+        // otherwise gated only per-source (250ms each). When many block sources come due in the same pass - e.g. you
+        // dock to a huge base and dozens of sealed sources' 250ms timers align - they all probe at once, a periodic
+        // spike. Cap fresh probes per 50ms window; over-budget sources reuse their cached probe (they stay "due" and
+        // re-probe on the next pass as the budget frees, within ~one extra interval). Deliberately generous so normal
+        // scenes never hit it and behave identically; only a packed base degrades gracefully.
+        private static readonly TimeSpan ProbeBudgetWindow = TimeSpan.FromMilliseconds(50);
+        private const int MaxProbesPerWindow = 12;
+        private static DateTime _probeBudgetWindowStartUtc = DateTime.MinValue;
+        private static int _probesThisWindow;
         // Best-case (occlusion-ignoring) distance gain below which a source is inaudible no matter what detour the
         // flood might find, so the around-the-corner search is pure wasted work. Gated on DISTANCE, not the occluded
         // gain - the flood is what UN-occludes a source, so gating on the occluded result would suppress its purpose.
@@ -827,9 +837,18 @@ namespace RealisticSoundPlus.AudioEngineV2
             if (!PathProbeCache.TryGetValue(key, out PathProbeState state))
                 state = CreateDefaultPathProbe(now);
 
-            bool probeDue = now - state.LastProbeUtc >= PathProbeInterval;
+            if (now - _probeBudgetWindowStartUtc >= ProbeBudgetWindow)
+            {
+                _probeBudgetWindowStartUtc = now;
+                _probesThisWindow = 0;
+            }
+            // The source's interval has elapsed => it wants a fresh probe; run it only if the per-window probe budget
+            // has a free slot. Over budget, fall through to the reuse path (state keeps its old LastProbeUtc, so it
+            // stays due and re-probes on a later pass once the budget frees - bounded extra lag, covered by smoothing).
+            bool probeDue = now - state.LastProbeUtc >= PathProbeInterval && _probesThisWindow < MaxProbesPerWindow;
             if (probeDue)
             {
+                _probesThisWindow++;
                 _pathProbeCacheMisses = SaturatingIncrement(_pathProbeCacheMisses);
                 PathProbeState prevState = state; // keep the previous route so it can be reused (hysteresis)
                 PathProbeMeasurement measurement = ProbeSinglePath(source, listener, settings, settings.PlayerFilterBlockStructureThicknessScale, sourceClearRadius);
