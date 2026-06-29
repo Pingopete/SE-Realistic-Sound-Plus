@@ -44,6 +44,13 @@ namespace RealisticSoundPlus.AudioEngineV2
         // "heavy repeating frame drop on the move"). Between floods the cheap portal-slide already tracks your live
         // position, so the route topology only needs an occasional refresh: gate the flood to this cadence.
         private static readonly TimeSpan AirPathRecomputeMinInterval = TimeSpan.FromMilliseconds(750);
+        // A source whose last flood found NO path (a sealed interior block) is re-checked on a longer cadence than a
+        // source carrying a live route: its verdict only changes when the structure / a door does, so re-running the
+        // failed, frontier-exhausting flood every 750ms while you fly past a base full of sealed block sounds is
+        // wasted work that saturates the global flood slot. A genuinely opened path is still picked up within these
+        // intervals (and listener movement still drives the recompute), so audible behaviour is preserved.
+        private static readonly TimeSpan SealedAirPathRecomputeMinInterval = TimeSpan.FromMilliseconds(1500);
+        private static readonly TimeSpan SealedAirPathRecomputeMaxAge = TimeSpan.FromMilliseconds(3500);
         // GLOBAL flood rate limit across ALL sources (the per-source MinInterval above only spaces one source). A hull
         // packed with occluded block sounds - 20-30 of them when the first-person camera sits inside the ship - would
         // otherwise fire a flood-fill for every one of them on the same frame while flying, dragging the game to a
@@ -954,8 +961,14 @@ namespace RealisticSoundPlus.AudioEngineV2
                     // a source on a DIFFERENT grid moving past you. AirPathListenerPos is now stored grid-local too.
                     Vector3D listenerGridLocal = V2AudioListenerState.ToGridLocal(sourceGrid, listener);
                     bool listenerMoved = Vector3D.DistanceSquared(listenerGridLocal, prevState.AirPathListenerPos) > AirPathRecomputeMovedSq;
-                    bool intervalElapsed = now - prevState.AirPathComputeUtc >= AirPathRecomputeMinInterval;
-                    bool routeStale = now - prevState.AirPathComputeUtc > AirPathRecomputeMaxAge;
+                    // Sealed sources (probed, main ray blocked, no air path found) re-check on the longer Sealed*
+                    // cadence so flying past many of them doesn't re-flood each every 750ms; live-route sources keep
+                    // the responsive intervals so rounding a corner still slides/refreshes the route promptly.
+                    bool prevSealed = prevState.AirPathProbed && prevState.MainRayBlocked && !prevState.AirPathAvailable;
+                    TimeSpan recomputeMinInterval = prevSealed ? SealedAirPathRecomputeMinInterval : AirPathRecomputeMinInterval;
+                    TimeSpan recomputeMaxAge = prevSealed ? SealedAirPathRecomputeMaxAge : AirPathRecomputeMaxAge;
+                    bool intervalElapsed = now - prevState.AirPathComputeUtc >= recomputeMinInterval;
+                    bool routeStale = now - prevState.AirPathComputeUtc > recomputeMaxAge;
                     // Full flood only when you've actually moved AND the rate-limit has elapsed (or the held route is
                     // stale). Otherwise hold the topology and slide the portal - cheap, no flood, no GC spike.
                     bool wantRecompute = routeStale || (listenerMoved && intervalElapsed);
