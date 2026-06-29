@@ -382,6 +382,11 @@ namespace RealisticSoundPlus.AudioEngineV2
             return resolved;
         }
 
+        // Resolved member (property or field) cached per (Type, name). The lookup names are constant literals, so the
+        // inner dictionary keys never allocate. Was a fresh GetProperty/GetField reflection scan on every call (per
+        // engine voice on a registry miss). Missing members are cached as null so they aren't re-reflected either.
+        private static readonly Dictionary<Type, Dictionary<string, MemberInfo>> MemberCache = new Dictionary<Type, Dictionary<string, MemberInfo>>();
+
         private static object TryReadMember(object instance, string name)
         {
             if (instance == null || string.IsNullOrWhiteSpace(name))
@@ -389,17 +394,35 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             try
             {
-                PropertyInfo property = instance.GetType().GetProperty(name, InstanceMembers);
-                if (property != null)
+                MemberInfo member = ResolveMember(instance.GetType(), name);
+                if (member is PropertyInfo property)
                     return property.GetValue(instance, null);
-
-                FieldInfo field = instance.GetType().GetField(name, InstanceMembers);
-                return field?.GetValue(instance);
+                if (member is FieldInfo field)
+                    return field.GetValue(instance);
+                return null;
             }
             catch
             {
                 return null;
             }
+        }
+
+        private static MemberInfo ResolveMember(Type type, string name)
+        {
+            Dictionary<string, MemberInfo> byName;
+            if (!MemberCache.TryGetValue(type, out byName))
+            {
+                byName = new Dictionary<string, MemberInfo>(StringComparer.Ordinal);
+                MemberCache[type] = byName;
+            }
+
+            MemberInfo member;
+            if (byName.TryGetValue(name, out member))
+                return member;
+
+            member = (MemberInfo)type.GetProperty(name, InstanceMembers) ?? type.GetField(name, InstanceMembers);
+            byName[name] = member;
+            return member;
         }
 
         private static float DistanceCutoff(float nearFrequency, float farFrequency, float range, float curve, float distance)
