@@ -17,12 +17,12 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static readonly TimeSpan SampleLifetime = TimeSpan.FromSeconds(2);
         private const float FilterBypassMuffle = 0.10f;
         private const BindingFlags InstanceMembers = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-        private static readonly Dictionary<IMySourceVoice, string> LastVoiceSignatures = new Dictionary<IMySourceVoice, string>();
+        private static readonly Dictionary<IMySourceVoice, VoiceFilterSig> LastVoiceSignatures = new Dictionary<IMySourceVoice, VoiceFilterSig>();
         private static readonly Dictionary<IMySourceVoice, AuxFilterSmoothingState> FilterSmoothingStates = new Dictionary<IMySourceVoice, AuxFilterSmoothingState>();
         private static readonly Dictionary<IMySourceVoice, AuxVolumeSmoothingState> VolumeSmoothingStates = new Dictionary<IMySourceVoice, AuxVolumeSmoothingState>();
         private static readonly Dictionary<IMySourceVoice, float> BaseVoiceMultipliers = new Dictionary<IMySourceVoice, float>();
         private static readonly Dictionary<IMySourceVoice, float> BaseVoiceRawVolumes = new Dictionary<IMySourceVoice, float>();
-        private static readonly Dictionary<IMySourceVoice, string> LastVoiceVolumeSignatures = new Dictionary<IMySourceVoice, string>();
+        private static readonly Dictionary<IMySourceVoice, VoiceVolumeSig> LastVoiceVolumeSignatures = new Dictionary<IMySourceVoice, VoiceVolumeSig>();
         private static readonly Dictionary<Type, MemberInfo> RawVoiceVolumeMembers = new Dictionary<Type, MemberInfo>();
         private static readonly Dictionary<Type, HashSet<string>> RejectedRawVoiceVolumeMembers = new Dictionary<Type, HashSet<string>>();
         private static readonly HashSet<Type> RawVoiceVolumeMemberMisses = new HashSet<Type>();
@@ -501,9 +501,15 @@ namespace RealisticSoundPlus.AudioEngineV2
             sample.RequestedOutput = observedVolume * target;
             sample.EffectiveOutput = observedVolume * voice.VolumeMultiplier;
             float smoothedTarget = SmoothVolumeMultiplier(voice, target, sample.Category);
-            string signature = string.Format(CultureInfo.InvariantCulture, "{0}:{1:0.000}:{2:0.000}", sample.Category ?? "?", smoothedTarget, controlBase);
-            if (LastVoiceVolumeSignatures.TryGetValue(voice, out string previous)
-                && string.Equals(previous, signature, StringComparison.Ordinal)
+            // Field comparison instead of a per-call string.Format signature (same 1/1000 quantization). Same dedup,
+            // no allocation; the explicit VolumeMultiplier delta check below still guards the actual skip.
+            string normalizedCategory = sample.Category ?? "?";
+            int targetMilli = (int)Math.Round(smoothedTarget * 1000f);
+            int baseMilli = (int)Math.Round(controlBase * 1000f);
+            if (LastVoiceVolumeSignatures.TryGetValue(voice, out VoiceVolumeSig previous)
+                && previous.TargetMilli == targetMilli
+                && previous.BaseMilli == baseMilli
+                && string.Equals(previous.Category, normalizedCategory, StringComparison.Ordinal)
                 && Math.Abs(voice.VolumeMultiplier - smoothedTarget) <= 0.002f)
             {
                 sample.EffectiveOutput = observedVolume * voice.VolumeMultiplier;
@@ -513,7 +519,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             voice.VolumeMultiplier = smoothedTarget;
             sample.VoiceMultiplier = voice.VolumeMultiplier;
             sample.EffectiveOutput = observedVolume * voice.VolumeMultiplier;
-            LastVoiceVolumeSignatures[voice] = signature;
+            LastVoiceVolumeSignatures[voice] = new VoiceVolumeSig { Category = normalizedCategory, TargetMilli = targetMilli, BaseMilli = baseMilli };
             return true;
         }
 
@@ -824,20 +830,24 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             SmoothFilterParameters(voice, filterType, frequency, q, category, out float smoothedFrequency, out float smoothedQ);
 
-            string signature = string.Format(
-                CultureInfo.InvariantCulture,
-                "{0}:{1}:{2:0}:{3:0.00}",
-                category ?? "?",
-                filterType ?? "LowPass",
-                RspDynamicAudioFilters.SanitizeFrequency(smoothedFrequency),
-                RspDynamicAudioFilters.SanitizeQ(smoothedQ));
+            // Field comparison instead of a per-call string.Format signature (same quantization: freq to whole Hz, Q
+            // to 1/100). Skips the redundant biquad write when nothing changed; getting the rounding marginally
+            // different only changes the skip rate, never the value actually written below - so it is output-safe.
+            string normalizedCategory = category ?? "?";
+            string normalizedType = filterType ?? "LowPass";
+            int freqHz = (int)Math.Round(RspDynamicAudioFilters.SanitizeFrequency(smoothedFrequency));
+            int qCenti = (int)Math.Round(RspDynamicAudioFilters.SanitizeQ(smoothedQ) * 100f);
 
-            if (LastVoiceSignatures.TryGetValue(voice, out string previous) && string.Equals(previous, signature, StringComparison.Ordinal))
+            if (LastVoiceSignatures.TryGetValue(voice, out VoiceFilterSig previous)
+                && previous.FreqHz == freqHz
+                && previous.QCenti == qCenti
+                && string.Equals(previous.Category, normalizedCategory, StringComparison.Ordinal)
+                && string.Equals(previous.FilterType, normalizedType, StringComparison.Ordinal))
                 return true;
 
             bool applied = RspDynamicAudioFilters.TryApplyLiveFilterParameters(voice, filterType, smoothedFrequency, smoothedQ);
             if (applied)
-                LastVoiceSignatures[voice] = signature;
+                LastVoiceSignatures[voice] = new VoiceFilterSig { Category = normalizedCategory, FilterType = normalizedType, FreqHz = freqHz, QCenti = qCenti };
 
             return applied;
         }
@@ -1177,6 +1187,22 @@ namespace RealisticSoundPlus.AudioEngineV2
             public float Frequency;
             public float Q;
             public DateTime UpdatedUtc;
+        }
+
+        // Per-voice change-detection signatures, compared by field instead of a formatted string (no per-call alloc).
+        private struct VoiceFilterSig
+        {
+            public string Category;
+            public string FilterType;
+            public int FreqHz;
+            public int QCenti;
+        }
+
+        private struct VoiceVolumeSig
+        {
+            public string Category;
+            public int TargetMilli;
+            public int BaseMilli;
         }
 
         private struct AuxVolumeSmoothingState
