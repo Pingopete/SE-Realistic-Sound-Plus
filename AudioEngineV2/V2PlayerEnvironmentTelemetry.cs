@@ -19,6 +19,12 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static readonly TimeSpan ActiveUpdateInterval = TimeSpan.FromMilliseconds(500);
         private static readonly TimeSpan StableUpdateInterval = TimeSpan.FromSeconds(1);
         private static readonly TimeSpan StableVanillaFallbackUpdateInterval = TimeSpan.FromSeconds(1);
+        // After a viewpoint teleport (1st<->3rd flips InsideShip / a seat change), the env map's directional cells
+        // still hold the PREVIOUS viewpoint's openness and only EMA-crawl back to the new scan over several seconds.
+        // For this short window the cells adopt the fresh scan immediately (alpha=1) so the in-bridge muffle
+        // re-converges in ~1 sweep. This is a convergence-RATE accelerator only - it changes nothing the rays compute.
+        private static readonly TimeSpan EnvMapSnapWindow = TimeSpan.FromMilliseconds(1200);
+        private static DateTime _envMapSnapUntilUtc = DateTime.MinValue;
         private static readonly TimeSpan PressureRefreshInterval = TimeSpan.FromMilliseconds(100);
         private const int SphereRingSegments = 6;
         private const float SphereRayWeight = 1.00f;
@@ -107,6 +113,17 @@ namespace RealisticSoundPlus.AudioEngineV2
         public static void Update(V2AudioListenerState listener)
         {
             DateTime now = DateTime.UtcNow;
+            // Open the env-map snap window on a viewpoint discontinuity - InsideShip flipping (1st<->3rd) or a mode
+            // change (seat in/out). This is ONLY a trigger to re-converge the env map faster; it injects no
+            // sealed/unsealed value and touches no occlusion setting or sound path. InsideShip is camera/seat-based
+            // (not airtight-based), so flipping back to 1st person re-evaluates the existing occlusion quickly.
+            if (_latest.Valid
+                && (listener.InsideShip != _lastSampleInsideShip
+                    || !string.Equals(listener.ModeName ?? string.Empty, _lastSampleModeName ?? string.Empty, StringComparison.Ordinal)))
+            {
+                _envMapSnapUntilUtc = now + EnvMapSnapWindow;
+            }
+
             RealisticSoundPlusSettings settings = SettingsManager.Current;
             TimeSpan updateInterval = ResolveUpdateInterval(listener, settings);
             if (now - _lastUpdateUtc < updateInterval)
@@ -1249,7 +1266,9 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             int n = _envMapCellCount;
             int stride = _envMapStride;
-            float alpha = Clamp(settings.PlayerEnvMapCellAlpha, 0.1f, 1.0f);
+            // During the post-teleport snap window, adopt fresh ray values immediately (alpha=1) instead of crawling
+            // up from the previous viewpoint's stale cells - re-converges in ~1 sweep rather than several seconds.
+            float alpha = now < _envMapSnapUntilUtc ? 1f : Clamp(settings.PlayerEnvMapCellAlpha, 0.1f, 1.0f);
             int rays = Math.Min(Math.Max(1, settings.PlayerEnvMapRaysPerUpdate), n);
 
             for (int k = 0; k < rays; k++)
