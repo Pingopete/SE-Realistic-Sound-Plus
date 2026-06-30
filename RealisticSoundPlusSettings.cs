@@ -41,6 +41,7 @@ namespace RealisticSoundPlus
         public float EngineFilterHullDistanceCurve { get; set; } = 1.26052666f;
         public float EngineFilterHullQ { get; set; } = 1.191213f;
         public float EngineFilterAirEnvironmentOcclusionContribution { get; set; } = 1f;
+        public float EngineFilterEnvVolumeMuffleContribution { get; set; } = 0f;
         public float EngineFilterInteriorMaxFrequency { get; set; } = 8000f;
         public float EngineFilterVacuumContactFrequency { get; set; } = 20.2895f;
         public float PlayerEnvRayLength { get; set; } = 27.8737087f;
@@ -427,6 +428,9 @@ namespace RealisticSoundPlus
                 case "thrusterenvocclusion":
                 case "thrusterairenvocclusion":
                 case "airenvocclusion": value = settings.EngineFilterAirEnvironmentOcclusionContribution; return true;
+                case "engineenvvolumemuffle":
+                case "enginevolumeenvocclusion":
+                case "airenvvolumeocclusion": value = settings.EngineFilterEnvVolumeMuffleContribution; return true;
                 case "engineinteriorcutoff":
                 case "enginefilterinteriorcutoff":
                 case "interiorcutoff": value = settings.EngineFilterInteriorMaxFrequency; return true;
@@ -812,6 +816,11 @@ namespace RealisticSoundPlus
                 case "thrusterairenvocclusion":
                 case "airenvocclusion":
                     Current.EngineFilterAirEnvironmentOcclusionContribution = value;
+                    break;
+                case "engineenvvolumemuffle":
+                case "enginevolumeenvocclusion":
+                case "airenvvolumeocclusion":
+                    Current.EngineFilterEnvVolumeMuffleContribution = value;
                     break;
                 case "engineinteriorcutoff":
                 case "enginefilterinteriorcutoff":
@@ -1703,6 +1712,7 @@ namespace RealisticSoundPlus
             Current.EngineFilterHullDistanceCurve = Clamp(Current.EngineFilterHullDistanceCurve, 0.1f, 5f);
             Current.EngineFilterHullQ = Clamp(Current.EngineFilterHullQ, AudioEngineV2.RspDynamicAudioFilters.MinFilterQ, AudioEngineV2.RspDynamicAudioFilters.MaxFilterQ);
             Current.EngineFilterAirEnvironmentOcclusionContribution = Clamp(Current.EngineFilterAirEnvironmentOcclusionContribution, 0f, 8f);
+            Current.EngineFilterEnvVolumeMuffleContribution = Clamp(Current.EngineFilterEnvVolumeMuffleContribution, 0f, 8f);
             Current.EngineFilterInteriorMaxFrequency = Clamp(Current.EngineFilterInteriorMaxFrequency, AudioEngineV2.RspDynamicAudioFilters.MinFilterFrequency, AudioEngineV2.RspDynamicAudioFilters.MaxFilterFrequency);
             Current.EngineFilterVacuumContactFrequency = Clamp(Current.EngineFilterVacuumContactFrequency, AudioEngineV2.RspDynamicAudioFilters.MinFilterFrequency, AudioEngineV2.RspDynamicAudioFilters.MaxFilterFrequency);
             Current.PlayerEnvRayLength = Clamp(Current.PlayerEnvRayLength, 5f, 1000f);

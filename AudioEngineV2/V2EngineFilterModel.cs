@@ -69,6 +69,9 @@ namespace RealisticSoundPlus.AudioEngineV2
             float airDistanceGain = SixDirectionSourceModel.EvaluateDistanceGain(distance, settings.EngineFilterAirRange, settings.EngineFilterAirDistanceCurve);
             float hullDistanceGain = SixDirectionSourceModel.EvaluateDistanceGain(distance, settings.EngineFilterHullRange, settings.EngineFilterHullDistanceCurve);
             float distanceGain = BlendPathDistanceGain(airDistanceGain, airWeight, hullDistanceGain, hullWeight, contact, fallback && !fallbackAirRecovered);
+            // Env VOLUME muffle: reduce engine volume by the env occlusion at the player's position, scaled by its own
+            // slider - the volume companion to the cutoff darkening (ApplyEngineEnvMuffle above), on the SAME metric.
+            distanceGain *= 1f - ResolveEngineEnvVolumeMuffle(settings, airPressure);
 
             sample = new V2EngineFilterSample
             {
@@ -464,6 +467,21 @@ namespace RealisticSoundPlus.AudioEngineV2
             float muffle = Clamp01(env.FinalMuffling * scalar);
             active = muffle > 0.001f;
             return muffle;
+        }
+
+        // Engine env VOLUME muffle: the volume companion to ResolveEngineEnvMuffle. Same metric (the env probe's
+        // FinalMuffling at the player's CURRENT position, atmosphere-gated) but its OWN slider, returned as a 0..1
+        // attenuation that is multiplied into the engine distance gain. 0 (default) leaves engine volume unchanged.
+        private static float ResolveEngineEnvVolumeMuffle(RealisticSoundPlusSettings settings, float airPressure)
+        {
+            float scalar = settings?.EngineFilterEnvVolumeMuffleContribution ?? 0f;
+            if (scalar <= 0f || airPressure <= 0.01f)
+                return 0f;
+
+            if (!V2PlayerEnvironmentTelemetry.TryGetLatest(out V2PlayerEnvironmentSample env))
+                return 0f;
+
+            return Clamp01(env.FinalMuffling * scalar);
         }
 
         // Darken the engine cutoff toward its most-muffled air tone (the air-far cutoff) by the env-muffle amount, in
