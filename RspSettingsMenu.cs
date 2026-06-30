@@ -354,29 +354,44 @@ namespace RealisticSoundPlus
 
         private void AddBottomButtons()
         {
-            Add(Controls, Button("Save", new Vector2(-0.29f, 0.38f), "Write current runtime settings to XML.", button =>
+            Add(Controls, Button("Save", new Vector2(-0.30f, 0.38f), "Write current runtime settings to XML.", button =>
             {
                 SettingsManager.Save();
                 Notify("Saved settings.");
                 SyncControlsFromSettings();
             }));
 
-            Add(Controls, Button("Reload", new Vector2(-0.095f, 0.38f), "Load XML settings and refresh this menu.", button =>
+            Add(Controls, Button("Reload", new Vector2(-0.15f, 0.38f), "Load XML settings and refresh this menu.", button =>
             {
                 SettingsManager.Load();
                 Notify("Reloaded settings.");
                 SyncControlsFromSettings();
             }));
 
-            Add(Controls, Button("Show", new Vector2(0.095f, 0.38f), "Print current runtime settings to chat.", button =>
+            Add(Controls, Button("Show", new Vector2(0.0f, 0.38f), "Print current runtime settings to chat.", button =>
             {
                 Notify(SettingsManager.Summary());
             }));
 
-            Add(Controls, Button("Log Path", new Vector2(0.29f, 0.38f), "Print RSP debug log path to chat.", button =>
+            Add(Controls, Button("Log Path", new Vector2(0.15f, 0.38f), "Print RSP debug log path to chat.", button =>
             {
                 Notify(V2DebugLog.Path);
             }));
+
+            // Anchored debug-logging toggle. Colour reflects state (teal = on, dark = off), matching the in-list
+            // toggles. Logging adds per-event main-thread string/GC overhead, so turning it OFF is the quickest win
+            // for periodic stationary hitching; leave it ON only while diagnosing.
+            MyGuiControlButton logToggle = Button("Logging", new Vector2(0.30f, 0.38f),
+                "RSP debug logging on/off. Turn OFF for normal play - per-event logging adds main-thread string/GC overhead that can cause periodic hitching. Teal = on, dark = off.",
+                button =>
+                {
+                    SettingsManager.Current.V2DebugLogEnabled = !SettingsManager.Current.V2DebugLogEnabled;
+                    SettingsManager.Save();
+                    button.ColorMask = SettingsManager.Current.V2DebugLogEnabled ? ToggleOn : ToggleOff;
+                    Notify(SettingsManager.Current.V2DebugLogEnabled ? "RSP debug logging ON." : "RSP debug logging OFF.");
+                });
+            logToggle.ColorMask = SettingsManager.Current.V2DebugLogEnabled ? ToggleOn : ToggleOff;
+            Add(Controls, logToggle);
         }
 
         private void AddGroupTabs()
