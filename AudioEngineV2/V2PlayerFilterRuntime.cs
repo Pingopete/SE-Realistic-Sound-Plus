@@ -814,7 +814,22 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             // Volume isn't established at bind, so pass a nominal score: classification only needs the cue + physical
             // source to derive the cutoff target. We apply ONLY the filter here, never the volume.
-            if (!TryClassifyAndCalculate(voice, cueName, 1f, settings, out V2PlayerFilterSample sample))
+            // CACHE-ONLY: the occlusion must NOT run a fresh synchronous probe/flood here - that ran on the game thread
+            // for every block-sound start and stalled the frame for re-triggering machine cues (the continuous hitch).
+            // We reuse the source's already-computed occlusion (a re-trigger hits its prior probe); a first-ever play
+            // finds no cache, classifies as unoccluded, and is skipped - the reactive 50ms pass filters it shortly.
+            V2PlayerFilterSample sample;
+            V2AuxSourceOcclusionTelemetry.BeginCacheOnlyProbe();
+            bool classified;
+            try
+            {
+                classified = TryClassifyAndCalculate(voice, cueName, 1f, settings, out sample);
+            }
+            finally
+            {
+                V2AuxSourceOcclusionTelemetry.EndCacheOnlyProbe();
+            }
+            if (!classified)
                 return false;
 
             if (sample.Muffle <= FilterBypassMuffle)

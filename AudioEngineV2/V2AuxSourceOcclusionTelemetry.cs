@@ -69,6 +69,19 @@ namespace RealisticSoundPlus.AudioEngineV2
         private const int MaxProbesPerWindow = 12;
         private static DateTime _probeBudgetWindowStartUtc = DateTime.MinValue;
         private static int _probesThisWindow;
+        // When set, ProbePath uses only the cached occlusion - no fresh ray/voxel/march/flood. Scoped on the game
+        // thread around the synchronous bind-time pre-filter so a re-triggering sound never stalls the frame.
+        private static bool _cacheOnlyProbe;
+
+        public static void BeginCacheOnlyProbe()
+        {
+            _cacheOnlyProbe = true;
+        }
+
+        public static void EndCacheOnlyProbe()
+        {
+            _cacheOnlyProbe = false;
+        }
         // Best-case (occlusion-ignoring) distance gain below which a source is inaudible no matter what detour the
         // flood might find, so the around-the-corner search is pure wasted work. Gated on DISTANCE, not the occluded
         // gain - the flood is what UN-occludes a source, so gating on the occluded result would suppress its purpose.
@@ -845,7 +858,12 @@ namespace RealisticSoundPlus.AudioEngineV2
             // The source's interval has elapsed => it wants a fresh probe; run it only if the per-window probe budget
             // has a free slot. Over budget, fall through to the reuse path (state keeps its old LastProbeUtc, so it
             // stays due and re-probes on a later pass once the budget frees - bounded extra lag, covered by smoothing).
-            bool probeDue = now - state.LastProbeUtc >= PathProbeInterval && _probesThisWindow < MaxProbesPerWindow;
+            // Cache-only mode (set around the bind-time pre-filter): never run a fresh synchronous probe/flood - reuse
+            // whatever occlusion is already cached for this source (a re-triggering sound hits its previous probe), or
+            // fall through to the default (unoccluded) state so the caller skips. This is THE fix for the continuous
+            // hitch: block sounds that re-trigger constantly were each running the full ray/voxel/march/flood on the
+            // game thread at SetSound. The reactive 50ms ProcessVoices pass still refreshes the real occlusion.
+            bool probeDue = !_cacheOnlyProbe && now - state.LastProbeUtc >= PathProbeInterval && _probesThisWindow < MaxProbesPerWindow;
             if (probeDue)
             {
                 _probesThisWindow++;
