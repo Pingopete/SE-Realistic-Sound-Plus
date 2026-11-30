@@ -1131,7 +1131,11 @@ namespace RealisticSoundPlus.AudioEngineV2
         // the wet by that muffle volume gain to hold the reverb at its in-room level while the dry collapses. Floor
         // caps the boost (1/floor) so a near-total seal still tapers the reverb to silence instead of exploding.
         private const float BlockWetCompFloor = 0.2f;  // max compensation = 1/0.2 = 5x
-        private const float BlockWetMixMax = 4f;        // absolute ceiling on the wet mix into the XAPO
+        // Absolute ceiling on the wet mix into the XAPO. Was 4f, but on a long CONTINUOUS source (jukebox music) a 4x
+        // wet drive pushed the FDN output far past full-scale and the reverb sat permanently in the clip/limiter
+        // region (the gradually-building distortion). 2f still lets occlusion lift the reverb well above its in-room
+        // level as the dry collapses, without driving a sustained source into overload.
+        private const float BlockWetMixMax = 2f;
         // Hard cap on how many sound-block voices carry their own reverb XAPO at once. Each XAPO is a full delay-line
         // reverb running at the device rate, so a room packed with speakers/jukeboxes would spin up dozens of heavy
         // processors - audio-thread load that can starve voices and glitch the whole mix ("distortion builds then
@@ -1297,6 +1301,13 @@ namespace RealisticSoundPlus.AudioEngineV2
                             continue;
 
                         string cue = voice.CueEnum.ToString();
+                        // Per-voice reverb candidacy is SOUND-BLOCKS ONLY (jukebox/speaker/SoundBlock). Widening to
+                        // sustained machinery (air vents, reactors, engines, ...) spawned a burst of reverb-XAPO attaches
+                        // at world load on a base full of them (added=8 in ONE scan, and the count even ran past the
+                        // 8-voice cap: attached=9/8), around the launch freeze. Reverted to remove it as a variable while
+                        // we measure the real per-frame cost - and because the burst + over-cap are genuine bugs anyway.
+                        // Re-add machinery reverb only once the attach path is safe: throttle to <=1 attach/scan, enforce
+                        // the cap strictly, and confirm the processor rate matches the device (ctor logs 44100Hz).
                         if (!V2AuxCueClassifier.IsSoundBlockCue(cue))
                             continue;
 

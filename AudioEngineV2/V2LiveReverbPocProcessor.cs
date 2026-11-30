@@ -15,6 +15,13 @@ namespace RealisticSoundPlus.AudioEngineV2
         private const float StartupRampSeconds = 0.35f;
         private const float InternalSampleLimit = 1.25f;
         private const float UnsafeSampleLimit = 8f;
+        // Feed-forward wet-bus limiter. A continuous full-scale source lets the FDN settle at a loud steady state;
+        // SoftLimit/ClampOutput only bend instantaneous peaks, so without active gain reduction the level climbed until
+        // every sample hard-clipped (the building distortion). Fast attack catches the rise, slow release keeps the
+        // reverb tail from pumping.
+        private const float LimiterThreshold = 0.85f;
+        private const float LimiterAttack = 0.25f;
+        private const float LimiterRelease = 0.0002f;
         private const float OutputSampleLimit = 0.98f;
 
         private readonly RegistrationProperties _registration;
@@ -53,6 +60,7 @@ namespace RealisticSoundPlus.AudioEngineV2
         // reverb instance untouched; the block reverb instance drives these from occlusion (dry down, wet up).
         private volatile float _blockDryGain = 1f;
         private volatile float _blockWetMix = 1f;
+        private float _limiterEnv;  // feed-forward wet-bus limiter envelope (audio thread only)
         private float _tailEnergy;
         private float _lastRoomSize;
         private float _lastRadius;
@@ -416,6 +424,12 @@ namespace RealisticSoundPlus.AudioEngineV2
                         ? (earlyL + earlyR + lateL + lateR) * 0.5f + echo
                         : (ch == 0 ? earlyL + lateL : earlyR + lateR) + echo;
                     float mixed = _wetOnly ? wet : _blockDryGain * source + _blockWetMix * wet;
+                    // Feed-forward limiter: hold the sustained level under threshold so a continuous source settles
+                    // clean instead of clipping harder and harder as the FDN energy creeps up (the building distortion).
+                    float absMixed = Math.Abs(mixed);
+                    _limiterEnv += (absMixed - _limiterEnv) * (absMixed > _limiterEnv ? LimiterAttack : LimiterRelease);
+                    if (_limiterEnv > LimiterThreshold)
+                        mixed *= LimiterThreshold / _limiterEnv;
                     mixed = ClampOutput(SoftLimit(mixed));
                     outSamples[frameBase + ch] = mixed;
 
@@ -443,7 +457,13 @@ namespace RealisticSoundPlus.AudioEngineV2
             _earlyWriteFrame = earlyWrite;
             _echoWriteFrame = echoWrite;
             Interlocked.Add(ref _processedFramesSinceReset, frames);
-            if (unsafeState || !IsFinite(energy) || energy > UnsafeSampleLimit)
+            // Wipe ONLY on genuine instability (NaN/Inf). The old `energy > UnsafeSampleLimit` trigger wiped every
+            // delay line whenever the running level merely got loud - which a continuous full-scale source reaches as a
+            // bounded steady state - dropping the whole tail at once: THE audible "collapse", after which it slowly
+            // refilled and the cycle repeated. Every per-line write is ClampInternal'd and every feedback coefficient
+            // is < 1, so the field cannot actually diverge; the feed-forward limiter holds the OUTPUT clean. So a loud
+            // tail no longer needs an emergency wipe - only a real non-finite sample does.
+            if (unsafeState || !IsFinite(energy))
             {
                 Interlocked.Increment(ref _panicClearCount);
                 ClearBuffers();
@@ -630,6 +650,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             _earlyWriteFrame = 0;
             _echoWriteFrame = 0;
             _tailEnergy = 0f;
+            _limiterEnv = 0f;
             Interlocked.Exchange(ref _processedFramesSinceReset, 0);
         }
 
@@ -654,7 +675,11 @@ namespace RealisticSoundPlus.AudioEngineV2
                 int delay = Math.Max(37, (int)Math.Round(baseMs[i] * scale * densityScale * sampleRate / 1000f) | 1);
                 delay = ClampInt(delay, 1, Math.Max(1, _lateRingFrames - 1));
                 _lateDelayFrames[i] = delay;
-                _lateFeedback[i] = Clamp((float)Math.Pow(10.0, -3.0 * (delay / (double)sampleRate) / Math.Max(0.35f, decaySeconds)), 0.08f, 0.985f);
+                // Ceiling lowered 0.985 -> 0.96: 0.985 is an almost-lossless loop that HOARDS energy under a
+                // continuous full-scale feed, the root of the jukebox build-up. 0.96 still gives a multi-second tail
+                // (and only caps the very longest decay settings; moderate decays compute well below this and are
+                // unchanged) while leaving real headroom so the field reaches a bounded steady state.
+                _lateFeedback[i] = Clamp((float)Math.Pow(10.0, -3.0 * (delay / (double)sampleRate) / Math.Max(0.35f, decaySeconds)), 0.08f, 0.96f);
             }
         }
 
