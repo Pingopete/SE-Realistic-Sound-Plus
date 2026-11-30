@@ -186,7 +186,13 @@ namespace RealisticSoundPlus.AudioEngineV2
             float airDistanceGain = SixDirectionSourceModel.EvaluateDistanceGain(distance, settings.EngineFilterAirRange, settings.EngineFilterAirDistanceCurve);
             float hullDistanceGain = SixDirectionSourceModel.EvaluateDistanceGain(distance, settings.EngineFilterHullRange, settings.EngineFilterHullDistanceCurve);
             bool fallbackAirRecovered = fallback && airWeight > 0.001f;
-            return BlendPathDistanceGain(airDistanceGain, airWeight, hullDistanceGain, hullWeight, contact, fallback && !fallbackAirRecovered);
+            float distanceGain = BlendPathDistanceGain(airDistanceGain, airWeight, hullDistanceGain, hullWeight, contact, fallback && !fallbackAirRecovered);
+            // Env VOLUME muffle: this is the REAL engine-volume path - V2GridAudioState multiplies this gain straight
+            // into the idle/active/state layer volumes. The companion line in TryCalculate only fed the filter sample's
+            // telemetry DistanceGain, never the voice, which is why the slider was inaudible. Same metric/gating as the
+            // cutoff darkening (ResolveEngineEnvMuffle), driven by its own slider.
+            distanceGain *= 1f - ResolveEngineEnvVolumeMuffle(settings, airPressure);
+            return distanceGain;
         }
 
         public static float CalculateHullDistanceGain(Vector3D sourcePosition, RealisticSoundPlusSettings settings)
