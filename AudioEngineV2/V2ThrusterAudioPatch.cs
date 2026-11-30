@@ -24,7 +24,9 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             try
             {
+                long __t = System.Diagnostics.Stopwatch.GetTimestamp();
                 AudioEngineV2Runtime.ReportThruster(__instance);
+                AudioEngineV2Runtime.AddThrusterReportTicks(System.Diagnostics.Stopwatch.GetTimestamp() - __t);
 
                 if (++_patchHits == 1)
                     MyLog.Default.WriteLineAndConsole("[RealisticSoundPlus] V2 thruster reporter is active.");

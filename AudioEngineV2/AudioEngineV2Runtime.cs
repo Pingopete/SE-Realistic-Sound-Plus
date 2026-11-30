@@ -47,6 +47,31 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static DateTime _lastThrusterReportFailureLogUtc = DateTime.MinValue;
         private static DateTime _lastGridAudioFailureLogUtc = DateTime.MinValue;
         private static DateTime _lastBlockReverbScanUtc = DateTime.MinValue;
+        // Per-second frame-cost instrumentation (reset each FormatDebugLine tick = once/sec while logging is on). Shows
+        // where RSP's GAME-THREAD time actually goes so a load/dock freeze can be attributed to a subsystem (or ruled
+        // out) with DATA, not guesses. total/max are the whole per-frame Update; the bracketed phases break it down;
+        // bind* is the per-new-voice pre-filter that fires in a burst at world load (thousands of voices binding).
+        private static long _perfFrameTotalTicks, _perfFrameMaxTicks, _perfFrameCount;
+        private static long _perfManagedTicks, _perfEnvTicks, _perfFilterTicks, _perfOcclTicks, _perfReverbTicks, _perfThrusterTicks;
+        private static long _bindTicks, _bindCount;
+        private static long _reportThrusterTicks, _reportThrusterCount;
+
+        // Called by the bind-time voice pre-filter (RspDynamicAudioFilters.TryPreFilterNewVoice) so its cost - which
+        // runs in a Harmony patch OUTSIDE the per-frame Update, invisible to the phase timers - is captured too.
+        public static void AddBindTicks(long ticks)
+        {
+            _bindTicks += ticks;
+            _bindCount++;
+        }
+
+        // Called by the per-thruster patch (V2ThrusterAudioPatch.AfterSimulation -> ReportThruster), which fires for
+        // EVERY thruster EVERY sim frame - dozens of hydrogen engines x many vehicles = the prime load-freeze suspect,
+        // and also outside the per-frame Update, so it needs its own timer.
+        public static void AddThrusterReportTicks(long ticks)
+        {
+            _reportThrusterTicks += ticks;
+            _reportThrusterCount++;
+        }
         private static long _lastEmptySourceDiscoveryGridId;
         private static int _emitterBindingGeneration;
         private static string _lastEmitterBindingSignature;
@@ -134,20 +159,32 @@ namespace RealisticSoundPlus.AudioEngineV2
                 SuppressLegacyReverbRoute();
             }
 
+            long __frameStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            long __t;
+            __t = System.Diagnostics.Stopwatch.GetTimestamp();
             V2ManagedDspReverbRuntime.Update();
+            _perfManagedTicks += System.Diagnostics.Stopwatch.GetTimestamp() - __t;
             V2ReverbDiagnosticPing.Update();
             TrackEmitterBindingSignature();
             _listener = V2AudioListenerState.Capture();
             _hasListener = true;
+            __t = System.Diagnostics.Stopwatch.GetTimestamp();
             V2PlayerEnvironmentTelemetry.Update(_listener);
+            _perfEnvTicks += System.Diagnostics.Stopwatch.GetTimestamp() - __t;
+            __t = System.Diagnostics.Stopwatch.GetTimestamp();
             V2PlayerFilterRuntime.Update();
+            _perfFilterTicks += System.Diagnostics.Stopwatch.GetTimestamp() - __t;
+            __t = System.Diagnostics.Stopwatch.GetTimestamp();
             V2AuxSourceOcclusionTelemetry.Update();
+            _perfOcclTicks += System.Diagnostics.Stopwatch.GetTimestamp() - __t;
             DateTime blockReverbNow = DateTime.UtcNow;
             if (blockReverbNow - _lastBlockReverbScanUtc >= BlockReverbScanInterval)
             {
                 _lastBlockReverbScanUtc = blockReverbNow;
+                __t = System.Diagnostics.Stopwatch.GetTimestamp();
                 V2GlobalReverbRuntime.UpdateBlockDryWetSplit();
                 V2GlobalReverbRuntime.UpdateBlockSourceReverb();
+                _perfReverbTicks += System.Diagnostics.Stopwatch.GetTimestamp() - __t;
             }
             LogListenerTransitionIfChanged(_listener);
             if (_listener.VanillaFallback)
@@ -161,8 +198,10 @@ namespace RealisticSoundPlus.AudioEngineV2
             }
             else
             {
+                __t = System.Diagnostics.Stopwatch.GetTimestamp();
                 EnsureListenerGridThrustersKnown("update");
                 RefreshKnownThrustersIfDue();
+                _perfThrusterTicks += System.Diagnostics.Stopwatch.GetTimestamp() - __t;
             }
 
             CleanupEmptyGridStates();
@@ -173,6 +212,11 @@ namespace RealisticSoundPlus.AudioEngineV2
                 _loggedEnabled = true;
                 MyLog.Default.WriteLineAndConsole("[RealisticSoundPlus] Audio Engine V2 is the active ship-engine route. Six-direction detail/state emitter routing is active while the listener is inside or controlling a ship.");
             }
+
+            long __frameTicks = System.Diagnostics.Stopwatch.GetTimestamp() - __frameStart;
+            _perfFrameTotalTicks += __frameTicks;
+            if (__frameTicks > _perfFrameMaxTicks) _perfFrameMaxTicks = __frameTicks;
+            _perfFrameCount++;
         }
 
         private static void SuppressLegacyReverbRoute()
@@ -222,6 +266,28 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             if (thruster == null || thruster.CubeGrid == null)
                 return;
+
+            // BOUND the tracked set to what's actually audible. This Harmony postfix fires for EVERY thruster in the
+            // world every sim frame; a 105-grid / 7000+ thruster asteroid base is thousands of calls per frame. The old
+            // code RememberThruster'd every one of them BEFORE the grid check, so KnownThrusters ballooned, the census
+            // re-scanned all 7140 each interval, and MinimumKnownThrustersBeforeGridCensus then wrongly saw itself as
+            // "full" - frame time snowballed into the load hang the logs show (thr climbing 286->3436->7140, rej into
+            // the thousands). Only the listener's grid is audible - plus remote grids when that feature is enabled - so
+            // everything else early-outs here for the cost of one grid-id compare. Audible output is identical
+            // (ProcessThruster already rejected these); we simply stop TRACKING and re-scanning them.
+            if (!_hasListener)
+            {
+                _listener = V2AudioListenerState.Capture();
+                _hasListener = true;
+            }
+            bool onListenerGrid = !_listener.VanillaFallback
+                && _listener.GridEntityId != 0L
+                && thruster.CubeGrid.EntityId == _listener.GridEntityId;
+            if (!onListenerGrid && !TryShouldProcessRemoteCollapsedThruster(thruster, _listener, out _))
+            {
+                _gridMismatchThrusterReports = SaturatingIncrement(_gridMismatchThrusterReports);
+                return;
+            }
 
             RememberThruster(thruster);
             ProcessThruster(thruster, false, true);
@@ -651,7 +717,28 @@ namespace RealisticSoundPlus.AudioEngineV2
 
         public static string FormatDebugLine()
         {
-            return V2AudioDebugState.Format();
+            return V2AudioDebugState.Format() + " " + FormatFramePerf();
+        }
+
+        // Per-second game-thread cost breakdown. total/max = whole per-frame Update; phases split it; bind = the
+        // per-new-voice pre-filter burst at load. A multi-second freeze with a HIGH max here (or high bind ms) is RSP;
+        // a freeze while these stay tiny means RSP was blocked by something else on the same thread. Reset per call
+        // (once/sec via FormatDebugLine).
+        private static string FormatFramePerf()
+        {
+            double toMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            string s = string.Format(
+                System.Globalization.CultureInfo.InvariantCulture,
+                "FRAME/s tot={0:0.0}ms max={1:0.0}ms n={2} [mgd={3:0.0} env={4:0.0} filt={5:0.0} occl={6:0.0} rvb={7:0.0} thr={8:0.0}] bind={9}/{10:0.0}ms reportThr={11}/{12:0.0}ms",
+                _perfFrameTotalTicks * toMs, _perfFrameMaxTicks * toMs, _perfFrameCount,
+                _perfManagedTicks * toMs, _perfEnvTicks * toMs, _perfFilterTicks * toMs, _perfOcclTicks * toMs,
+                _perfReverbTicks * toMs, _perfThrusterTicks * toMs, _bindCount, _bindTicks * toMs,
+                _reportThrusterCount, _reportThrusterTicks * toMs);
+            _perfFrameTotalTicks = 0; _perfFrameMaxTicks = 0; _perfFrameCount = 0;
+            _perfManagedTicks = 0; _perfEnvTicks = 0; _perfFilterTicks = 0; _perfOcclTicks = 0; _perfReverbTicks = 0; _perfThrusterTicks = 0;
+            _bindTicks = 0; _bindCount = 0;
+            _reportThrusterTicks = 0; _reportThrusterCount = 0;
+            return s;
         }
 
         public static void DrawDebugMarkers()

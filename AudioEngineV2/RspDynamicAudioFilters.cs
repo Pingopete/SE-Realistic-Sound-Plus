@@ -286,6 +286,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             if (emitter == null || voice == null || settings == null)
                 return false;
 
+            long __bt = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 if (IsLiveCustomFilterTarget(emitter))
@@ -301,6 +302,10 @@ namespace RealisticSoundPlus.AudioEngineV2
             catch
             {
                 return false;
+            }
+            finally
+            {
+                AudioEngineV2Runtime.AddBindTicks(System.Diagnostics.Stopwatch.GetTimestamp() - __bt);
             }
         }
 

@@ -30,6 +30,13 @@ namespace RealisticSoundPlus.AudioEngineV2
         // Route hysteresis: re-run the flood-fill only when the listener has moved past this, or the route is
         // this old. Stops the discrete grid route flip-flopping when sub-cell jitter flips the listener cell.
         private const double AirPathRecomputeMovedSq = 0.4 * 0.4; // ~0.4 m
+        // Skip the air-path flood for sources beyond this straight-line distance; past it a blocked source uses the
+        // vanilla straight-line directional position (still fully occluded/muffled/distance-attenuated - only the
+        // around-the-corner REROUTING is dropped). The expensive floods on a large base are faint far sources running
+        // ~90k-cell searches to route a barely-audible hum; beyond ~30m that routing is inaudible and not worth the
+        // frame cost. Near-range routing (doorways - the occlusion you actually notice) is untouched. Paired with a
+        // per-flood wall-clock cap (V2GridStructureProbe.FloodTimeBudgetTicks) that also bounds near-but-DEEP detours.
+        private const double MaxAirPathFloodDistanceSq = 30.0 * 30.0;
         // Portal hold hysteresis: a freshly recomputed portal must be at least this much DEEPER (farther from the
         // listener) than the held one to replace it; otherwise, while the held portal is still in sight, it stays.
         private const double PortalHoldDepthEpsSq = 1.0 * 1.0; // ~1 m of "clearly deeper" before advancing
@@ -37,13 +44,20 @@ namespace RealisticSoundPlus.AudioEngineV2
         // the route bridged) only within this distance of that line. Beyond it the source is directly visible and
         // the occlusion clears immediately - no waiting for the 3 s aperture memory to lapse.
         private const double StraightClearApertureOnLineM = 3.0;
-        private static readonly TimeSpan AirPathRecomputeMaxAge = TimeSpan.FromMilliseconds(2500);
+        // Extended 2500->8000ms: on a large static base a found route does not change while you stand still, so
+        // re-flooding it every 2.5s just re-ran the expensive air-path search for nothing (a big chunk of the frame
+        // spikes). Listener movement still re-floods promptly (the listenerMoved path), so responsiveness is unchanged;
+        // this only relaxes the idle refresh of an unchanging route.
+        private static readonly TimeSpan AirPathRecomputeMaxAge = TimeSpan.FromMilliseconds(8000);
         // Minimum wall-clock between full flood-fill recomputes for one source. The flood (structure discovery) is
         // the only work that runs WHILE MOVING - every source recomputes on each 500 ms poll, and each flood
         // allocates large search buffers, so a moving player triggers a synchronised GC/CPU spike every poll (the
         // "heavy repeating frame drop on the move"). Between floods the cheap portal-slide already tracks your live
-        // position, so the route topology only needs an occasional refresh: gate the flood to this cadence.
-        private static readonly TimeSpan AirPathRecomputeMinInterval = TimeSpan.FromMilliseconds(750);
+        // position, so the route topology only needs an occasional refresh: gate the flood to this cadence. Tightened
+        // (was 750ms) now that sealed banks short-circuit before the flood instead of saturating the global slot - a
+        // live route can track at this rate without the generator-bank stutter, so the emitter position keeps up with
+        // you moving behind cover instead of trailing by ~a second (the "modified position updates slowly" regression).
+        private static readonly TimeSpan AirPathRecomputeMinInterval = TimeSpan.FromMilliseconds(350);
         // A source whose last flood found NO path (a sealed interior block) is re-checked on a longer cadence than a
         // source carrying a live route: its verdict only changes when the structure / a door does, so re-running the
         // failed, frontier-exhausting flood every 750ms while you fly past a base full of sealed block sounds is
@@ -114,6 +128,16 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static long _airPathFound;
         private static long _airPathMerged;
         private static long _thinSealHits;
+        // Per-second occlusion-cost diagnostic (reset each FormatPerfSummary tick = once/sec while logging is on). Tells
+        // us where the game-thread time goes when a block bank stutters: how many sources were processed (calc), how
+        // many expensive floods ran and the ms spent in them, how many were short-circuited as sealed-room, how many
+        // raycasts fired, and how often the probe budget deferred. Cheap counters; floodMs uses Stopwatch ticks.
+        private static long _perfCalcCalls;
+        private static long _perfRaysRun;
+        private static long _perfFloodsRun;
+        private static long _perfFloodTicks;
+        private static long _perfSealedShort;
+        private static long _perfDeferBudget;
         // Last air-path source's reposition decision, surfaced in the perf line for diagnosis.
         private static string _dbgRepoCue = "-";
         private static bool _dbgRepoPortalValid;
@@ -212,9 +236,10 @@ namespace RealisticSoundPlus.AudioEngineV2
 
         public static string FormatPerfSummary()
         {
-            return string.Format(
+            double tickToMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            string summary = string.Format(
                 CultureInfo.InvariantCulture,
-                "aux rayState={4}/{5} rangeFar={0} rays={1} voxel={2} thick={3} airPath={6}/{7} thinSeal={8} repo[{9}:pv={10} R={11} b={12:0.00} mv={13:0.0}m air={14:0.0}m]",
+                "aux rayState={4}/{5} rangeFar={0} rays={1} voxel={2} thick={3} airPath={6}/{7} thinSeal={8} | PERF/s calc={15} rays={16} floods={17} floodMs={18:0.0} sealedShort={19} deferBudget={20} repo[{9}:pv={10} R={11} b={12:0.00} mv={13:0.0}m air={14:0.0}m]",
                 _rangeRejects,
                 _pathRays,
                 _voxelEstimates,
@@ -229,7 +254,20 @@ namespace RealisticSoundPlus.AudioEngineV2
                 _dbgRepoApplied ? "Y" : "N",
                 _dbgRepoBlend,
                 _dbgRepoMoveMeters,
-                _dbgRepoAirLen);
+                _dbgRepoAirLen,
+                _perfCalcCalls,
+                _perfRaysRun,
+                _perfFloodsRun,
+                _perfFloodTicks * tickToMs,
+                _perfSealedShort,
+                _perfDeferBudget);
+            _perfCalcCalls = 0;
+            _perfRaysRun = 0;
+            _perfFloodsRun = 0;
+            _perfFloodTicks = 0;
+            _perfSealedShort = 0;
+            _perfDeferBudget = 0;
+            return summary;
         }
 
         public static string FormatSources(int maxLines)
@@ -398,6 +436,7 @@ namespace RealisticSoundPlus.AudioEngineV2
 
         private static V2AuxSourceOcclusionSample Calculate(string kind, string cueName, float score, Vector3D source, Vector3D listener, string className, long sourceEntityId)
         {
+            _perfCalcCalls = SaturatingIncrement(_perfCalcCalls);
             RealisticSoundPlusSettings settings = SettingsManager.Current;
             float distance = (float)Vector3D.Distance(source, listener);
             float pathLength = distance;
@@ -867,6 +906,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             if (probeDue)
             {
                 _probesThisWindow++;
+                _perfRaysRun = SaturatingIncrement(_perfRaysRun);
                 _pathProbeCacheMisses = SaturatingIncrement(_pathProbeCacheMisses);
                 PathProbeState prevState = state; // keep the previous route so it can be reused (hysteresis)
                 PathProbeMeasurement measurement = ProbeSinglePath(source, listener, settings, settings.PlayerFilterBlockStructureThicknessScale, sourceClearRadius);
@@ -987,6 +1027,53 @@ namespace RealisticSoundPlus.AudioEngineV2
                         return;
                     }
 
+                    // CHEAP SEALED-ROOM SHORT-CIRCUIT (the power-generator-bank hitch). An airtight oxygen room has no
+                    // acoustic opening by definition, so a source sealed inside one while the listener is in a DIFFERENT
+                    // room can have no air path - the around-the-corner flood would walk its whole frontier (up to ~98k
+                    // cells across 3 expanding attempts) only to confirm "no route". A bank of sealed sources does that
+                    // for EVERY one, every cadence - the heavy stutter. Replace it with an O(1) pressurisation read (the
+                    // gas system already knows). Same SEALED verdict as the flood would reach, reached without the walk -
+                    // an optimization, not a behaviour change. Only when through-block routing is off (that mode leaks
+                    // sound through solid walls, so a sealed room CAN still carry a path and must run the real search).
+                    // Self-corrects: open a door and IsAirtight flips false next probe, so the flood runs again.
+                    if (!settings.PlayerFilterBlockAirPathThroughBlocks && sourceGrid != null)
+                    {
+                        Vector3I sealedSourceCell = sourceGrid.WorldToGridInteger(source);
+                        if (V2GridStructureProbe.TryGetRoomGeometry(sourceGrid, sealedSourceCell, out V2RoomGeometry sealedSourceRoom)
+                            && sealedSourceRoom.Airtight
+                            && V2PlayerEnvironmentTelemetry.TryCompareOxygenRooms(listener, source, out bool sealedSameRoom, out _)
+                            && !sealedSameRoom)
+                        {
+                            _perfSealedShort = SaturatingIncrement(_perfSealedShort);
+                            state.AirPathAvailable = false;
+                            state.AirPathLength = 0f;
+                            state.PortalValid = false;
+                            state.PortalWorld = Vector3D.Zero;
+                            state.AirRoute = null;
+                            state.AirPathListenerPos = V2AudioListenerState.ToGridLocal(sourceGrid, listener);
+                            state.AirPathComputeUtc = now;
+                            state.LastProbeUtc = now;
+                            state.UpdatedUtc = now;
+                            if (settings.PlayerFilterPathDebugEnabled)
+                                LogAirPathDiag(key, cueName, "sealed-room", measuredRayBlocked, false, recentAperture,
+                                    ApertureAgeMs(prevState, now), false, false, false, 0, listener, source);
+                            StorePathProbe(key, state, now);
+                            open = state.Open;
+                            blocked = state.Blocked;
+                            openWeight = state.OpenWeight;
+                            totalWeight = state.TotalWeight;
+                            weightedBlockedMeters = state.WeightedBlockedMeters;
+                            mainRayBlocked = state.MainRayBlocked;
+                            rayMeasuredBlocked = state.MeasuredRayBlocked;
+                            airPathAvailable = state.AirPathAvailable;
+                            airPathLength = state.AirPathLength;
+                            portalWorld = state.PortalWorld;
+                            portalValid = state.PortalValid;
+                            airRoute = state.AirRoute;
+                            return;
+                        }
+                    }
+
                     // Route hysteresis (ROOT-CAUSE fix for the position rubberbanding): the flood-fill runs on a
                     // discrete grid, so when sub-cell listener jitter flips WorldToGridInteger(listener) between
                     // two cells it returns a different route/portal and the emitter snaps back and forth. Only
@@ -1008,13 +1095,21 @@ namespace RealisticSoundPlus.AudioEngineV2
                     bool routeStale = now - prevState.AirPathComputeUtc > recomputeMaxAge;
                     // Full flood only when you've actually moved AND the rate-limit has elapsed (or the held route is
                     // stale). Otherwise hold the topology and slide the portal - cheap, no flood, no GC spike.
-                    bool wantRecompute = routeStale || (listenerMoved && intervalElapsed);
-                    // Bound the aggregate flood cost (the first-person flying stall): only flood an AUDIBLE source, and
-                    // only when the GLOBAL flood rate limit has a free slot. A hull full of occluded block sounds would
-                    // otherwise flood all of them on one frame. Inaudible / rate-limited sources hold their previous
-                    // route via reuse below (or stay air-path-unavailable if they never had one).
+                    // A source that JUST became blocked (you stepped behind cover this frame) floods immediately,
+                    // bypassing the min-interval, so the routed emitter position snaps to the opening at once instead
+                    // of waiting out the cadence - the other half of the "position updates slowly" regression. It is a
+                    // one-shot edge (next frame prevState is already blocked), so it cannot drive continuous flooding.
+                    bool justBlocked = state.MainRayBlocked && !prevState.MainRayBlocked;
+                    bool wantRecompute = routeStale || justBlocked || (listenerMoved && intervalElapsed);
+                    // Bound the aggregate flood cost (the first-person flying stall AND the large-base frame spikes):
+                    // only flood an AUDIBLE source that is close enough to be worth routing, and only when the GLOBAL
+                    // flood rate limit has a free slot. A hull full of occluded block sounds would otherwise flood all of
+                    // them on one frame. Inaudible / too-far / rate-limited sources hold their previous route via reuse
+                    // below (or stay air-path-unavailable if they never had one). The distance gate is THE fix for the
+                    // spikes: the ~49ms/flood offenders were all faint far sources running ~90k-cell searches.
+                    bool withinFloodRange = Vector3D.DistanceSquared(source, listener) <= MaxAirPathFloodDistanceSq;
                     bool floodSlotFree = now - _lastAirPathFloodUtc >= MinAirPathFloodSpacing;
-                    bool doRecompute = audible && floodSlotFree && wantRecompute;
+                    bool doRecompute = audible && withinFloodRange && floodSlotFree && wantRecompute;
                     if (prevState.AirPathProbed && prevState.MainRayBlocked && !doRecompute)
                     {
                         airDiagBranch = "reuse";
@@ -1048,6 +1143,8 @@ namespace RealisticSoundPlus.AudioEngineV2
                         // were defaulted above). Inaudible sources never need one; a rate-limited source resolves on a
                         // later pass when a slot frees.
                         airDiagBranch = audible ? "defer-budget" : "skip-inaudible";
+                        if (audible)
+                            _perfDeferBudget = SaturatingIncrement(_perfDeferBudget);
                     }
                     else
                     {
@@ -1075,6 +1172,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                             : (Vector3D?)null;
                         airDiagBranch = "recompute-miss";
                         airDiagAnchor = boundsAnchor.HasValue;
+                        long floodStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                         if (sourceGrid != null)
                         {
                             // Adaptive reach: a sealed stairwell can sit outside the tight source<->listener box,
@@ -1108,6 +1206,8 @@ namespace RealisticSoundPlus.AudioEngineV2
                                     break;
                             }
                         }
+                        _perfFloodTicks += System.Diagnostics.Stopwatch.GetTimestamp() - floodStartTicks;
+                        _perfFloodsRun = SaturatingIncrement(_perfFloodsRun);
                         state.AirPathListenerPos = listenerGridLocal;
                         state.AirPathComputeUtc = now;
                     }

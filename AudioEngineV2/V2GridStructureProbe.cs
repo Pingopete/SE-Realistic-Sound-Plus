@@ -58,6 +58,12 @@ namespace RealisticSoundPlus.AudioEngineV2
         // sealed source whose box is enormous. Sits under the 131072 hard clamp on the passed-in budget. Observed
         // stairwell boxes are ~45-50k, so this comfortably covers real routes while capping pathological cases.
         private const int FloodHardCellCap = 98304;
+        // Hard WALL-CLOCK cap on a single flood. The cell cap above bounds pathological sealed searches, but a FOUND
+        // route through a deep detour (a near source whose air path winds 50m+ through a dense base) can still visit
+        // tens of thousands of cells - measured ~25-49ms, a visible frame hitch even at 1-2/sec. Bail the search after
+        // this long: the source falls back to straight-line occlusion for that cell (no around-the-corner routing),
+        // exactly like an over-distance source. Shallow near routes finish in well under this and are unaffected.
+        private static readonly long FloodTimeBudgetTicks = (long)(System.Diagnostics.Stopwatch.Frequency * 0.006); // ~6ms
 
         // Boundary-seal diagnostic (debug-only; the caller sets SealDiagEnabled from the path-debug flag). While on,
         // the flood records the distinct NULL-airtight block subtypes it bumps into at the edge of the reachable
@@ -415,10 +421,19 @@ namespace RealisticSoundPlus.AudioEngineV2
                 if (SealDiagEnabled)
                     LastFloodSealTypes.Clear();
 
+                long floodStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                 bool reached = false;
                 while (frontier.Count > 0 && !reached)
                 {
                     if (dist.Count >= maxCells)
+                    {
+                        LastFloodBudgetHit = true;
+                        break;
+                    }
+                    // Wall-clock bail (checked every ~1024 cells so the check itself is negligible): a deep detour that
+                    // would run tens of ms is cut here, keeping any single flood frame-safe. The source then occludes
+                    // straight-line for now, exactly as if it were over-distance.
+                    if ((dist.Count & 1023) == 0 && System.Diagnostics.Stopwatch.GetTimestamp() - floodStartTicks > FloodTimeBudgetTicks)
                     {
                         LastFloodBudgetHit = true;
                         break;
