@@ -73,7 +73,8 @@
   </ItemGroup>
   <Target Name="DeployToPulsar" AfterTargets="Build" Condition="'$(DeployToPulsarOnBuild)' == 'true'">
     <MakeDir Directories="$(PulsarLocal)" />
-    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(PulsarLocal)\Realistic Sound Plus.dll" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(PulsarLocal)\plugin.dll" />
+    <Copy SourceFiles="plugin.xml" DestinationFiles="$(PulsarLocal)\plugin.xml" Condition="Exists('plugin.xml')" />
     <Copy SourceFiles="manifest.xml" DestinationFiles="$(PulsarLocal)\manifest.xml" Condition="Exists('manifest.xml')" />
   </Target>
 </Project>
