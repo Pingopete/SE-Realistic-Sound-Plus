@@ -598,14 +598,19 @@ namespace RealisticSoundPlus.AudioEngineV2
                 _state?.Stop();
             }
 
+            // Called every frame while the listener is in vanilla-fallback. It used to set the volume straight to
+            // zero - a hard cut of every engine layer on the frame the mode changed (an audible click). It now FADES
+            // through the same smoothing the layers normally use, and reaches true zero a moment later.
+            private const float SilenceFadeMs = 140f;
+
             public void Silence()
             {
-                _detailIdleValue = 0f;
-                _detailActiveValue = 0f;
-                _stateValue = 0f;
-                _detailIdle?.SetVolume(0f);
-                _detailActive?.SetVolume(0f);
-                _state?.SetVolume(0f);
+                _detailIdleValue = Smooth(_detailIdleValue, 0f, ref _lastDetailIdleUpdateUtc, SilenceFadeMs);
+                _detailActiveValue = Smooth(_detailActiveValue, 0f, ref _lastDetailActiveUpdateUtc, SilenceFadeMs);
+                _stateValue = Smooth(_stateValue, 0f, ref _lastStateUpdateUtc, SilenceFadeMs);
+                _detailIdle?.SetVolume(_detailIdleValue);
+                _detailActive?.SetVolume(_detailActiveValue);
+                _state?.SetVolume(_stateValue);
             }
 
             private static void StopLayer(ref LayerEmitter emitter, ref float value, ref DateTime lastUpdateUtc)

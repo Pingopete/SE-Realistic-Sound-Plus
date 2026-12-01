@@ -52,10 +52,31 @@ namespace RealisticSoundPlus
                 {
                     case "help":
                     case "?":
-                        Notify("/rsp menu | /rsp show | /rsp sounds | /rsp filters | /rsp catalog | /rsp reverbdiag | /rsp reverbroute world|global|managed | /rsp detail on | /rsp idle off | /rsp state on | /rsp detailgain 2 | /rsp cmdsmooth 2000 | /rsp auxsmooth 1000 | /rsp reverb on | /rsp playerenvray 120 | /rsp save");
+                        Notify("/rsp menu (also Ctrl+R) | /rsp mark <note> (bug marker, also Ctrl+Shift+M) | /rsp hotreload (experimental) | /rsp show | /rsp sounds | /rsp filters | /rsp catalog | /rsp reverbdiag | /rsp reverbroute world|global|managed | /rsp detail on | /rsp idle off | /rsp state on | /rsp detailgain 2 | /rsp cmdsmooth 2000 | /rsp auxsmooth 1000 | /rsp reverb on | /rsp playerenvray 120 | /rsp save");
                         break;
                     case "show":
                         Notify(SettingsManager.Summary());
+                        break;
+                    case "hotreload":
+                    case "hr":
+                        // Swap in the most recently built logic DLL without restarting the game (see
+                        // HotReloadBootstrap.cs). The bootstrap picks the request up at the end of this frame.
+                        if (Plugin.HostedByBootstrap)
+                        {
+                            Plugin.RequestHotReload();
+                            Notify("Hot reload requested (running build " + (Plugin.BuildStamp ?? "?") + "). Experimental: it froze the game once; a hang report is written if it does again.");
+                        }
+                        else
+                        {
+                            Notify("Hot reload is not available: this copy was not started by the bootstrap (restart the game once after installing it).");
+                        }
+                        break;
+                    case "mark":
+                    case "bug":
+                    case "m":
+                        // Bug marker: "/rsp mark vent too muffled" (or Ctrl+Shift+M). Saves the last ~45 s of the
+                        // sound ledger plus a full snapshot to its own capture file.
+                        Notify(V2SoundLedger.RequestMark(commandText.Length > parts[0].Length ? commandText.Substring(parts[0].Length).Trim() : null));
                         break;
                     case "menu":
                     case "ui":

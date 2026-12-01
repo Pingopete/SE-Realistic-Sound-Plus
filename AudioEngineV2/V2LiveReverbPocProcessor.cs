@@ -61,6 +61,43 @@ namespace RealisticSoundPlus.AudioEngineV2
         private volatile float _blockDryGain = 1f;
         private volatile float _blockWetMix = 1f;
         private float _limiterEnv;  // feed-forward wet-bus limiter envelope (audio thread only)
+
+        // ---- click-free parameter changes -------------------------------------------------------------------
+        // UpdateFromSettings (game thread) used to write every parameter straight into the fields Process (audio
+        // thread) reads, so each change landed as a step in the middle of the audio: a level or tone jump for the
+        // gains and filter, and a hard discontinuity for the delay lengths. Two mechanisms now sit in between.
+        //
+        // 1. Scalars GLIDE. The audio thread keeps its own running copy of each gain/coefficient and moves it
+        //    toward the target with a ~60 ms time constant, interpolated per sample across the block.
+        private const float ParameterGlideSeconds = 0.06f;
+        private bool _glideInitialized;
+        private float _curLowPassA;
+        private float _curEarlyGain;
+        private float _curLateGain;
+        private float _curEchoGain;
+        private float _curEchoFeedback;
+        private float _curDiffusionMix;
+        private float _curLateInputGain;
+
+        // 2. Delay GEOMETRY (late lines, early taps, echo) cannot glide - moving a tap is a jump by definition. It is
+        //    only changed when the new lengths differ meaningfully from the ones in use (small wobble in the room
+        //    estimate is ignored), at most a few times a second, and the change is applied by the audio thread at a
+        //    block boundary while the wet signal is briefly ducked to silence and brought back.
+        private const float GeometryChangeFraction = 0.06f;
+        private const float GeometryDuckSeconds = 0.025f;
+        private const float GeometryRecoverSeconds = 0.06f;
+        private static readonly TimeSpan GeometryMinInterval = TimeSpan.FromMilliseconds(350);
+        private readonly object _geometryLock = new object();
+        private readonly int[] _candidateLateDelayFrames = new int[DelayLineCount];
+        private readonly int[] _candidateEarlyTapFrames = new int[EarlyTapCount];
+        private readonly int[] _pendingLateDelayFrames = new int[DelayLineCount];
+        private readonly int[] _pendingEarlyTapFrames = new int[EarlyTapCount];
+        private int _pendingEchoDelayFrames;
+        private volatile int _geometrySwapPending;
+        private bool _geometryApplied;
+        private DateTime _lastGeometryStageUtc = DateTime.MinValue;
+        private int _swapPhase;        // audio thread: 0 idle, 1 ducking down, 2 recovering
+        private float _swapDuck = 1f;  // audio thread: wet multiplier during a geometry swap
         private float _tailEnergy;
         private float _lastRoomSize;
         private float _lastRadius;
@@ -197,12 +234,13 @@ namespace RealisticSoundPlus.AudioEngineV2
             float diffusion = Clamp01(parameters.Diffusion);
             float decay = Clamp(parameters.DecaySeconds, 0.25f, 24f);
             float pressure = Clamp01(parameters.AirPressure <= 0f ? 0f : parameters.AirPressure);
-            float pressureCurve = (float)Math.Sqrt(pressure);
+            // Reverb is airborne: its level follows the shared pressure level curve (it used sqrt + a 0.12 floor).
+            float pressureCurve = V2AirPressure.Level(pressure, settings);
             float apertureEnclosure = 1f - Clamp01(parameters.ApertureFraction);
             float enclosure = Math.Max(apertureEnclosure, Clamp01(parameters.ClosedFraction));
             enclosure = Math.Max(enclosure, Clamp01(parameters.StructuralOcclusion * 0.75f + parameters.FinalMuffling * 0.25f));
             float wetSend = Clamp(parameters.WetSend, 0f, 4f);
-            float pressureWet = 0.12f + pressureCurve * 0.88f;
+            float pressureWet = pressureCurve;
             float wetScale = wetSend * (0.18f + enclosure * 0.82f) * pressureWet;
             float hfFactor = Clamp(DbToLinear(parameters.HighFrequencyDb), 0.04f, 1f);
             float cutoff = Clamp(parameters.ToneHz * (0.55f + 0.45f * hfFactor), 350f, 20000f);
@@ -214,8 +252,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             float echoFeedback = Clamp((0.05f + room * 0.26f + decay * 0.018f) * (0.55f + pressureCurve * 0.45f), 0.02f, 0.58f);
             float echoDelayMs = Clamp(18f + parameters.EquivalentRadius * 6.5f + parameters.LateDelayMs * 0.35f, 24f, 280f);
 
-            BuildLateDelayFrames(room, density, decay, sampleRate);
-            BuildEarlyTapFrames(room, parameters.PredelayMs, sampleRate);
+            UpdateDelayGeometry(room, density, decay, parameters.PredelayMs, echoDelayMs, sampleRate);
 
             _diffusionMix = Clamp(0.35f + diffusion * 0.65f, 0.30f, 0.985f);
             _lateInputGain = Clamp(0.20f + density * 0.52f, 0.12f, 0.82f);
@@ -223,7 +260,6 @@ namespace RealisticSoundPlus.AudioEngineV2
             _lateGain = Clamp(lateGain, 0f, 1.2f);
             _echoGain = Clamp(echoGain, 0f, 0.75f);
             _echoFeedback = echoFeedback;
-            _echoDelayFrames = ClampInt((int)Math.Round(echoDelayMs * sampleRate / 1000f), 1, Math.Max(1, _echoRingFrames - 1));
             _lowPassA = Clamp(lowPassA, 0f, 0.9999f);
             _wetScale = wetScale;
             _lastRoomSize = room;
@@ -364,20 +400,51 @@ namespace RealisticSoundPlus.AudioEngineV2
             int lateWrite = ClampInt(_lateWriteFrame, 0, lateRingFrames - 1);
             int earlyWrite = ClampInt(_earlyWriteFrame, 0, earlyRingFrames - 1);
             int echoWrite = ClampInt(_echoWriteFrame, 0, echoRingFrames - 1);
-            float lowPassA = _lowPassA;
-            float earlyGain = _earlyGain;
-            float lateGain = _lateGain;
-            float echoGain = _echoGain;
-            float echoFeedback = _echoFeedback;
-            float diffusionMix = _diffusionMix;
-            float lateInputGain = _lateInputGain;
             float ramp = CalculateStartupRamp();
             _lastRamp = ramp;
-            earlyGain *= ramp;
-            lateGain *= ramp;
-            echoGain *= ramp;
-            echoFeedback *= ramp;
-            lateInputGain *= ramp;
+
+            // Glide every scalar from where the audio thread left it toward the current target, one small step per
+            // sample across this block (see the field comments). The first block simply adopts the targets.
+            float blockSeconds = frames / (float)Math.Max(8000, _sampleRate);
+            float glide = _glideInitialized ? 1f - (float)Math.Exp(-blockSeconds / ParameterGlideSeconds) : 1f;
+            if (!_glideInitialized)
+            {
+                _curLowPassA = _lowPassA;
+                _curEarlyGain = _earlyGain * ramp;
+                _curLateGain = _lateGain * ramp;
+                _curEchoGain = _echoGain * ramp;
+                _curEchoFeedback = _echoFeedback * ramp;
+                _curDiffusionMix = _diffusionMix;
+                _curLateInputGain = _lateInputGain * ramp;
+                _glideInitialized = true;
+            }
+
+            float invFrames = frames > 0 ? 1f / frames : 0f;
+            float lowPassA = _curLowPassA;
+            float earlyGain = _curEarlyGain;
+            float lateGain = _curLateGain;
+            float echoGain = _curEchoGain;
+            float echoFeedback = _curEchoFeedback;
+            float diffusionMix = _curDiffusionMix;
+            float lateInputGain = _curLateInputGain;
+            float lowPassAStep = (_lowPassA - lowPassA) * glide * invFrames;
+            float earlyGainStep = (_earlyGain * ramp - earlyGain) * glide * invFrames;
+            float lateGainStep = (_lateGain * ramp - lateGain) * glide * invFrames;
+            float echoGainStep = (_echoGain * ramp - echoGain) * glide * invFrames;
+            float echoFeedbackStep = (_echoFeedback * ramp - echoFeedback) * glide * invFrames;
+            float diffusionMixStep = (_diffusionMix - diffusionMix) * glide * invFrames;
+            float lateInputGainStep = (_lateInputGain * ramp - lateInputGain) * glide * invFrames;
+
+            // Delay-geometry swap: duck the wet to zero, swap at the block boundary, bring it back.
+            if (_swapPhase == 0 && _geometrySwapPending != 0)
+                _swapPhase = 1;
+            float duck = _swapDuck;
+            float duckTarget = duck;
+            if (_swapPhase == 1)
+                duckTarget = Math.Max(0f, duck - blockSeconds / GeometryDuckSeconds);
+            else if (_swapPhase == 2)
+                duckTarget = Math.Min(1f, duck + blockSeconds / GeometryRecoverSeconds);
+            float duckStep = (duckTarget - duck) * invFrames;
 
             for (int frame = 0; frame < frames; frame++)
             {
@@ -423,6 +490,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                     float wet = channels == 1
                         ? (earlyL + earlyR + lateL + lateR) * 0.5f + echo
                         : (ch == 0 ? earlyL + lateL : earlyR + lateR) + echo;
+                    wet *= duck;
                     float mixed = _wetOnly ? wet : _blockDryGain * source + _blockWetMix * wet;
                     // Feed-forward limiter: hold the sustained level under threshold so a continuous source settles
                     // clean instead of clipping harder and harder as the FDN energy creeps up (the building distortion).
@@ -442,6 +510,15 @@ namespace RealisticSoundPlus.AudioEngineV2
                         energy = absOutput + Math.Abs(wet);
                 }
 
+                lowPassA += lowPassAStep;
+                earlyGain += earlyGainStep;
+                lateGain += lateGainStep;
+                echoGain += echoGainStep;
+                echoFeedback += echoFeedbackStep;
+                diffusionMix += diffusionMixStep;
+                lateInputGain += lateInputGainStep;
+                duck += duckStep;
+
                 lateWrite++;
                 if (lateWrite >= lateRingFrames)
                     lateWrite = 0;
@@ -451,6 +528,24 @@ namespace RealisticSoundPlus.AudioEngineV2
                 echoWrite++;
                 if (echoWrite >= echoRingFrames)
                     echoWrite = 0;
+            }
+
+            _curLowPassA = Clamp(lowPassA, 0f, 0.9999f);
+            _curEarlyGain = earlyGain;
+            _curLateGain = lateGain;
+            _curEchoGain = echoGain;
+            _curEchoFeedback = echoFeedback;
+            _curDiffusionMix = diffusionMix;
+            _curLateInputGain = lateInputGain;
+            _swapDuck = duckTarget;
+            if (_swapPhase == 1 && duckTarget <= 0f)
+            {
+                ApplyPendingDelayGeometry(); // the wet is silent right now: the taps can move without a click
+                _swapPhase = 2;
+            }
+            else if (_swapPhase == 2 && duckTarget >= 1f)
+            {
+                _swapPhase = 0;
             }
 
             _lateWriteFrame = lateWrite;
@@ -623,6 +718,16 @@ namespace RealisticSoundPlus.AudioEngineV2
                 Interlocked.Exchange(ref _processedFramesSinceReset, 0);
                 Array.Clear(_lateDamp, 0, _lateDamp.Length);
                 Array.Clear(_echoDamp, 0, _echoDamp.Length);
+                // New buffers at a new rate: there is no history to protect, so the next geometry and parameter set
+                // are adopted outright instead of being glided/ducked from values that belonged to the old format.
+                lock (_geometryLock)
+                {
+                    _geometryApplied = false;
+                    _geometrySwapPending = 0;
+                }
+                _glideInitialized = false;
+                _swapPhase = 0;
+                _swapDuck = 1f;
             }
 
             _channels = channels;
@@ -665,16 +770,66 @@ namespace RealisticSoundPlus.AudioEngineV2
                 && _echoRingFrames > 0;
         }
 
-        private void BuildLateDelayFrames(float roomSize, float density, float decaySeconds, int sampleRate)
+        // Game thread. Works out the delay geometry the current parameters ask for and, if it differs enough from
+        // the geometry in use, stages it for the audio thread to swap in (see the field comments). The very first
+        // geometry is applied directly - nothing is playing through the effect yet.
+        private void UpdateDelayGeometry(float roomSize, float density, float decaySeconds, float predelayMs, float echoDelayMs, int sampleRate)
         {
             float[] baseMs = { 17.9f, 23.7f, 29.3f, 31.7f, 37.1f, 41.9f, 43.7f, 47.9f };
-            float scale = 0.85f + roomSize * 3.35f;
+            float lateScale = 0.85f + roomSize * 3.35f;
             float densityScale = 0.82f + density * 0.25f;
             for (int i = 0; i < DelayLineCount; i++)
             {
-                int delay = Math.Max(37, (int)Math.Round(baseMs[i] * scale * densityScale * sampleRate / 1000f) | 1);
-                delay = ClampInt(delay, 1, Math.Max(1, _lateRingFrames - 1));
-                _lateDelayFrames[i] = delay;
+                int delay = Math.Max(37, (int)Math.Round(baseMs[i] * lateScale * densityScale * sampleRate / 1000f) | 1);
+                _candidateLateDelayFrames[i] = ClampInt(delay, 1, Math.Max(1, _lateRingFrames - 1));
+            }
+
+            float earlyScale = 0.7f + roomSize * 2.4f;
+            float[] taps = { 8f, 13f, 21f, 34f, 55f, 89f };
+            for (int i = 0; i < EarlyTapCount; i++)
+            {
+                int delay = (int)Math.Round((Clamp(predelayMs, 0f, 220f) + taps[i] * earlyScale) * sampleRate / 1000f);
+                _candidateEarlyTapFrames[i] = ClampInt(delay, 1, Math.Max(1, _earlyRingFrames - 1));
+            }
+
+            int candidateEcho = ClampInt((int)Math.Round(echoDelayMs * sampleRate / 1000f), 1, Math.Max(1, _echoRingFrames - 1));
+
+            if (!_geometryApplied)
+            {
+                Array.Copy(_candidateLateDelayFrames, _lateDelayFrames, DelayLineCount);
+                Array.Copy(_candidateEarlyTapFrames, _earlyTapFrames, EarlyTapCount);
+                _echoDelayFrames = candidateEcho;
+                _geometryApplied = true;
+            }
+            else
+            {
+                bool changed = GeometryDiffers(candidateEcho, _echoDelayFrames);
+                for (int i = 0; i < DelayLineCount && !changed; i++)
+                    changed = GeometryDiffers(_candidateLateDelayFrames[i], _lateDelayFrames[i]);
+                for (int i = 0; i < EarlyTapCount && !changed; i++)
+                    changed = GeometryDiffers(_candidateEarlyTapFrames[i], _earlyTapFrames[i]);
+
+                DateTime now = DateTime.UtcNow;
+                if (changed && now - _lastGeometryStageUtc >= GeometryMinInterval)
+                {
+                    lock (_geometryLock)
+                    {
+                        Array.Copy(_candidateLateDelayFrames, _pendingLateDelayFrames, DelayLineCount);
+                        Array.Copy(_candidateEarlyTapFrames, _pendingEarlyTapFrames, EarlyTapCount);
+                        _pendingEchoDelayFrames = candidateEcho;
+                        _geometrySwapPending = 1;
+                    }
+
+                    _lastGeometryStageUtc = now;
+                }
+            }
+
+            // Feedback per line follows the decay time and the delay length that is (or is about to be) in effect.
+            // A feedback coefficient changing is a change of decay RATE, not a jump in the signal, so it is direct.
+            bool pending = _geometrySwapPending != 0;
+            for (int i = 0; i < DelayLineCount; i++)
+            {
+                int delay = pending ? _pendingLateDelayFrames[i] : _lateDelayFrames[i];
                 // Ceiling lowered 0.985 -> 0.96: 0.985 is an almost-lossless loop that HOARDS energy under a
                 // continuous full-scale feed, the root of the jukebox build-up. 0.96 still gives a multi-second tail
                 // (and only caps the very longest decay settings; moderate decays compute well below this and are
@@ -683,14 +838,23 @@ namespace RealisticSoundPlus.AudioEngineV2
             }
         }
 
-        private void BuildEarlyTapFrames(float roomSize, float predelayMs, int sampleRate)
+        private static bool GeometryDiffers(int candidate, int current)
         {
-            float scale = 0.7f + roomSize * 2.4f;
-            float[] taps = { 8f, 13f, 21f, 34f, 55f, 89f };
-            for (int i = 0; i < EarlyTapCount; i++)
+            return Math.Abs(candidate - current) > Math.Max(2, (int)(current * GeometryChangeFraction));
+        }
+
+        // Audio thread, called only while the wet signal is fully ducked.
+        private void ApplyPendingDelayGeometry()
+        {
+            lock (_geometryLock)
             {
-                int delay = (int)Math.Round((Clamp(predelayMs, 0f, 220f) + taps[i] * scale) * sampleRate / 1000f);
-                _earlyTapFrames[i] = ClampInt(delay, 1, Math.Max(1, _earlyRingFrames - 1));
+                if (_geometrySwapPending == 0)
+                    return;
+
+                Array.Copy(_pendingLateDelayFrames, _lateDelayFrames, DelayLineCount);
+                Array.Copy(_pendingEarlyTapFrames, _earlyTapFrames, EarlyTapCount);
+                _echoDelayFrames = _pendingEchoDelayFrames;
+                _geometrySwapPending = 0;
             }
         }
 

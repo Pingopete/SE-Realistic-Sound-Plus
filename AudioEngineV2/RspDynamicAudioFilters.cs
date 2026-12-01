@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using VRage.Audio;
 using VRage.Data.Audio;
 using VRage.Utils;
@@ -52,7 +53,29 @@ namespace RealisticSoundPlus.AudioEngineV2
 
         private static readonly Dictionary<Type, PropertyInfo> SourceVoiceProperties = new Dictionary<Type, PropertyInfo>();
         private static readonly Dictionary<Type, MethodInfo> SetFilterMethods = new Dictionary<Type, MethodInfo>();
-        private static readonly Dictionary<Type, MethodInfo> GetFilterMethods = new Dictionary<Type, MethodInfo>();
+        // The last filter the MOD wrote to each voice (diagnostics only). This replaces every native read-back:
+        // see TryGetLastWrittenFilter for why IXAudio2Voice::GetFilterParameters must never be called.
+        private sealed class WrittenFilter
+        {
+            public string Type;
+            public float XAudioFrequency;
+            public float OneOverQ;
+            public float SampleRate;
+            public long WrittenUtcTicks;
+            public SharpDX.XAudio2.FilterType FilterType;
+            // Filter ownership (see MarkFilterOwned / ShouldSkipGameFilterWrite).
+            public long OwnedUntilTicks;
+            public float GameCeilingXAudio;
+            public long GameCeilingTicks;
+        }
+
+        private static readonly long FilterOwnershipTicks = TimeSpan.FromMilliseconds(300).Ticks;
+        private static readonly long GameCeilingFreshTicks = TimeSpan.FromMilliseconds(250).Ticks;
+        // Does the GAME consider the listener to be in void? Sampled on the game thread by the player filter each
+        // pass, read on the game's sound-update thread by the effect patch.
+        internal static volatile bool GameListenerInVoid;
+
+        private static readonly ConditionalWeakTable<IMySourceVoice, WrittenFilter> WrittenFilters = new ConditionalWeakTable<IMySourceVoice, WrittenFilter>();
         private static readonly Dictionary<Type, PropertyInfo> VoiceDetailsProperties = new Dictionary<Type, PropertyInfo>();
         private static readonly Dictionary<Type, FieldInfo> VoiceDetailsSampleRateFields = new Dictionary<Type, FieldInfo>();
         private static readonly Dictionary<Type, FieldInfo> SoundDataSoundFields = new Dictionary<Type, FieldInfo>();
@@ -60,7 +83,6 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static readonly Dictionary<IMySourceVoice, EmitterVoiceBinding> EmitterVoiceBindings = new Dictionary<IMySourceVoice, EmitterVoiceBinding>();
         private static readonly HashSet<Type> SourceVoicePropertyMisses = new HashSet<Type>();
         private static readonly HashSet<Type> SetFilterMethodMisses = new HashSet<Type>();
-        private static readonly HashSet<Type> GetFilterMethodMisses = new HashSet<Type>();
         private static readonly HashSet<Type> VoiceDetailsPropertyMisses = new HashSet<Type>();
         private static readonly HashSet<Type> VoiceDetailsSampleRateMisses = new HashSet<Type>();
         private static readonly HashSet<Type> SoundDataSoundFieldMisses = new HashSet<Type>();
@@ -185,13 +207,15 @@ namespace RealisticSoundPlus.AudioEngineV2
                 SharpDX.XAudio2.Voice sharpVoice = sourceVoice as SharpDX.XAudio2.Voice;
                 if (sharpVoice != null)
                 {
+                    float sampleRate = ResolveSourceVoiceInputSampleRate(sourceVoice);
                     SharpDX.XAudio2.FilterParameters parameters = new SharpDX.XAudio2.FilterParameters
                     {
                         Type = ToSharpFilterTypeDirect(filterType),
-                        Frequency = ToXAudioFrequency(frequency, ResolveSourceVoiceInputSampleRate(sourceVoice)),
+                        Frequency = ClampToGameCeiling(voice, ToXAudioFrequency(frequency, sampleRate)),
                         OneOverQ = ToXAudioOneOverQ(q)
                     };
                     sharpVoice.SetFilterParameters(parameters, 0);
+                    RememberWrittenFilter(voice, parameters.Type, parameters.Frequency, parameters.OneOverQ, sampleRate);
                     return true;
                 }
 
@@ -207,6 +231,8 @@ namespace RealisticSoundPlus.AudioEngineV2
 
                 object boxedParameters = CreateSharpFilterParameters(filterType, frequency, q, sourceVoice);
                 setFilter.Invoke(sourceVoice, new[] { boxedParameters, 0 });
+                float fallbackRate = ResolveSourceVoiceInputSampleRate(sourceVoice);
+                RememberWrittenFilter(voice, ToSharpFilterTypeDirect(filterType), ToXAudioFrequency(frequency, fallbackRate), ToXAudioOneOverQ(q), fallbackRate);
                 return true;
             }
             catch (Exception ex)
@@ -297,6 +323,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                     return false;
                 }
 
+                V2PlayerFilterRuntime.MarkVoiceBound(voice);
                 return V2PlayerFilterRuntime.TryPreFilterNewVoice(voice, settings);
             }
             catch
@@ -475,6 +502,141 @@ namespace RealisticSoundPlus.AudioEngineV2
             {
                 return true;
             }
+        }
+
+        // ONE OWNER FOR A VOICE'S FILTER.
+        // A voice has a single filter. The game's effect instances (MyEffectInstance.UpdateFilter) rewrite it on every
+        // sound update for as long as an effect is on the voice: the helmet / cockpit low-passes, and - in vacuum -
+        // the cue's own "realistic filter" (realShipFilter, a fixed 300 Hz low-pass on every block cue that has no
+        // Real* variant). The player filter writes the same parameter 20 times a second, so on those voices its
+        // cutoff was overwritten within a frame: Block Hull Cutoff did nothing on a hydrogen engine or a timer block
+        // while it worked on a drill (whose cue carries no game filter), and closing the visor replaced the mod's
+        // occlusion/pressure tone with the helmet low-pass on every block sound.
+        // Rule: while the player filter is actively filtering a voice it OWNS that voice's filter and the game's
+        // write is skipped. The game's write still applies whenever the mod is not filtering the voice. With the
+        // listener in air the game effect is a helmet/cockpit low-pass, which stays as a CEILING on the mod's cutoff
+        // (visor down still dulls everything); in void it is a vacuum substitute for what the mod models itself, so
+        // there is no ceiling.
+        public static void MarkFilterOwned(IMySourceVoice voice)
+        {
+            if (voice == null)
+                return;
+
+            WrittenFilter written = WrittenFilters.GetOrCreateValue(voice);
+            long now = DateTime.UtcNow.Ticks;
+            bool lapsed = written.OwnedUntilTicks < now;
+            written.OwnedUntilTicks = now + FilterOwnershipTicks;
+            if (!lapsed || written.Type == null || !voice.IsValid)
+                return;
+
+            // Ownership (re)acquired: the game may have written its own filter in the meantime and the player
+            // filter's change-detection would not resend an unchanged value, so put the last written one back.
+            try
+            {
+                if (ResolveSourceVoice(voice) is SharpDX.XAudio2.Voice native)
+                {
+                    native.SetFilterParameters(new SharpDX.XAudio2.FilterParameters
+                    {
+                        Type = written.FilterType,
+                        Frequency = ClampToGameCeiling(voice, written.XAudioFrequency),
+                        OneOverQ = written.OneOverQ
+                    }, 0);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // Called from the MyEffectInstance.UpdateFilter prefix (game's sound-update thread). True = the mod owns this
+        // voice's filter right now and the game's write must be skipped.
+        public static bool ShouldSkipGameFilterWrite(object soundData, object soundEffect)
+        {
+            if (soundData == null || soundEffect == null || FrequencyField == null)
+                return false;
+
+            IMySourceVoice voice = ResolveSourceVoiceObjectFromSoundData(soundData) as IMySourceVoice;
+            if (voice == null || !WrittenFilters.TryGetValue(voice, out WrittenFilter written))
+                return false;
+
+            long now = DateTime.UtcNow.Ticks;
+            if (written.OwnedUntilTicks < now || written.Type == null)
+                return false;
+
+            if (GameListenerInVoid)
+                return true;
+
+            // In air: the game's effect is a helmet / cockpit low-pass. Publish it as the ceiling for the mod's
+            // writes; skip the game's write only once the mod's own value is at or below it, otherwise let the game
+            // write (that IS the lower of the two).
+            float gameFrequency;
+            try
+            {
+                gameFrequency = Convert.ToSingle(FrequencyField.GetValue(soundEffect), CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (gameFrequency <= 0f)
+                return true;
+
+            written.GameCeilingXAudio = gameFrequency;
+            written.GameCeilingTicks = now;
+            return written.XAudioFrequency <= gameFrequency + 0.0005f;
+        }
+
+        private static float ClampToGameCeiling(IMySourceVoice voice, float xaudioFrequency)
+        {
+            if (!WrittenFilters.TryGetValue(voice, out WrittenFilter written) || written.GameCeilingXAudio <= 0f)
+                return xaudioFrequency;
+
+            if (DateTime.UtcNow.Ticks - written.GameCeilingTicks > GameCeilingFreshTicks)
+                return xaudioFrequency;
+
+            return Math.Min(xaudioFrequency, written.GameCeilingXAudio);
+        }
+
+        private static void RememberWrittenFilter(IMySourceVoice voice, SharpDX.XAudio2.FilterType filterType, float xaudioFrequency, float oneOverQ, float sampleRate)
+        {
+            WrittenFilter written = WrittenFilters.GetOrCreateValue(voice);
+            written.FilterType = filterType;
+            written.Type = filterType.ToString();
+            written.XAudioFrequency = xaudioFrequency;
+            written.OneOverQ = oneOverQ;
+            written.SampleRate = sampleRate;
+            written.WrittenUtcTicks = DateTime.UtcNow.Ticks;
+        }
+
+        // Diagnostics for the sound ledger / debug log: the last filter THE MOD wrote to this voice, converted back
+        // to Hz (inverse of ToXAudioFrequency; a wide-open low-pass reads as sampleRate/6), and how long ago.
+        //
+        // NEVER read a filter back from XAudio2 instead (IXAudio2Voice::GetFilterParameters, SharpDX
+        // Voice.GetFilterParameters). In xaudio2_9.dll a SetFilterParameters hands the new values to the audio thread
+        // through a one-slot mailbox and leaves the slot marked "taken" until that voice is next PROCESSED;
+        // GetFilterParameters busy-waits on that mark while holding the voice lock. On a playing voice that is a
+        // stall of up to one audio pass; on a voice that is not being processed (not started yet, stopped, paused)
+        // it never returns. That was the hot-reload freeze of 2026-11-30: the debug-log read-back straight after a
+        // write, on the game's sound-update thread, with the game thread then waiting for that thread forever.
+        // Values the game itself writes are therefore not visible here.
+        public static bool TryGetLastWrittenFilter(IMySourceVoice voice, out string filterType, out float cutoffHz, out float oneOverQ, out float sampleRate, out double writtenSecondsAgo)
+        {
+            filterType = null;
+            cutoffHz = 0f;
+            oneOverQ = 0f;
+            sampleRate = 0f;
+            writtenSecondsAgo = 0.0;
+            if (voice == null || !WrittenFilters.TryGetValue(voice, out WrittenFilter written) || written.Type == null)
+                return false;
+
+            sampleRate = written.SampleRate < 6000f ? DefaultXAudioFilterSampleRate : written.SampleRate;
+            double x = Math.Max(0.0, Math.Min(2.0, written.XAudioFrequency));
+            cutoffHz = (float)(Math.Asin(x / 2.0) / Math.PI * sampleRate);
+            oneOverQ = written.OneOverQ;
+            filterType = written.Type;
+            writtenSecondsAgo = Math.Max(0.0, (DateTime.UtcNow.Ticks - written.WrittenUtcTicks) / (double)TimeSpan.TicksPerSecond);
+            return true;
         }
 
         public static bool TryResolveNativeSourceVoice(IMySourceVoice voice, out object sourceVoice)
@@ -920,36 +1082,6 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             SetFilterMethodMisses.Add(sourceVoiceType);
             LogLiveFilterReflectionFailure("SetFilterParameters missing on " + sourceVoiceType.FullName);
-            return null;
-        }
-
-        private static MethodInfo ResolveGetFilterMethod(Type sourceVoiceType)
-        {
-            if (sourceVoiceType == null || GetFilterMethodMisses.Contains(sourceVoiceType))
-                return null;
-
-            if (GetFilterMethods.TryGetValue(sourceVoiceType, out MethodInfo method))
-                return method;
-
-            MethodInfo[] methods = sourceVoiceType.GetMethods(InstanceMembers);
-            for (int i = 0; i < methods.Length; i++)
-            {
-                MethodInfo candidate = methods[i];
-                if (!string.Equals(candidate.Name, "GetFilterParameters", StringComparison.Ordinal))
-                    continue;
-
-                ParameterInfo[] parameters = candidate.GetParameters();
-                if (parameters.Length != 1)
-                    continue;
-
-                if (parameters[0].ParameterType.IsByRef && parameters[0].ParameterType.GetElementType() == SharpFilterParametersType)
-                {
-                    GetFilterMethods[sourceVoiceType] = candidate;
-                    return candidate;
-                }
-            }
-
-            GetFilterMethodMisses.Add(sourceVoiceType);
             return null;
         }
 
@@ -1431,38 +1563,20 @@ namespace RealisticSoundPlus.AudioEngineV2
             return value == long.MaxValue ? value : value + 1L;
         }
 
+        // What the mod last wrote to the voice. Deliberately NOT a native read-back (see TryGetLastWrittenFilter).
         private static string DescribeCurrentFilter(IMySourceVoice voice)
         {
-            if (voice == null || !HasLiveFilterReflection())
-                return "actual=unavailable";
+            if (!TryGetLastWrittenFilter(voice, out string type, out float cutoffHz, out float oneOverQ, out float sampleRate, out double ago))
+                return "wrote=none";
 
-            object sourceVoice = ResolveSourceVoice(voice);
-            if (sourceVoice == null)
-                return "actual=source-missing";
-
-            MethodInfo getFilter = ResolveGetFilterMethod(sourceVoice.GetType());
-            if (getFilter == null)
-                return "actual=readback-missing";
-
-            try
-            {
-                object parameters = Activator.CreateInstance(SharpFilterParametersType);
-                object[] args = new[] { parameters };
-                getFilter.Invoke(sourceVoice, args);
-                object current = args[0];
-                return string.Format(
-                    CultureInfo.InvariantCulture,
-                    "actual={0} xfreq={1:0.######} oneOverQ={2:0.###} sampleRate={3:0} maxHz={4:0.###}",
-                    SharpFilterTypeField.GetValue(current),
-                    SharpFilterFrequencyField.GetValue(current),
-                    SharpFilterOneOverQField.GetValue(current),
-                    ResolveSourceVoiceInputSampleRate(sourceVoice),
-                    GetMaxCutoffForSampleRate(ResolveSourceVoiceInputSampleRate(sourceVoice)));
-            }
-            catch (Exception ex)
-            {
-                return "actual=readback-failed:" + ex.Message;
-            }
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "wrote={0} hz={1:0.#} oneOverQ={2:0.###} sampleRate={3:0} maxHz={4:0.###}",
+                type,
+                cutoffHz,
+                oneOverQ,
+                sampleRate,
+                GetMaxCutoffForSampleRate(sampleRate));
         }
 
         private static Type ResolveType(string fullName)

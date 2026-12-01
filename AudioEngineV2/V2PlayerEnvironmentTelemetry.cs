@@ -108,6 +108,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                 _reverbRayDebugSamples.Clear();
             _lastReverbRayDebugUtc = DateTime.MinValue;
             ResetEnvMapAccumulator();
+            ResetInteriorAir();
         }
 
         public static void Update(V2AudioListenerState listener)
@@ -170,14 +171,55 @@ namespace RealisticSoundPlus.AudioEngineV2
             }
         }
 
-        public static bool TryCompareOxygenRooms(Vector3D first, Vector3D second, out bool sameRoom, out string reason)
+        // Which room a sound SOURCE sits in changes only when the structure does, so it is cached per source for a
+        // second instead of being re-probed for every block voice on every 50 ms filter pass (each probe walks the
+        // entity list and 27 cells).
+        private struct SourceRoomEntry
+        {
+            public OxygenProbe Probe;
+            public DateTime Utc;
+        }
+
+        private static readonly Dictionary<long, SourceRoomEntry> SourceRoomCache = new Dictionary<long, SourceRoomEntry>();
+        private static readonly TimeSpan SourceRoomLifetime = TimeSpan.FromSeconds(1);
+
+        // Is the source in the same oxygen room as the listener? first = listener position, second = source position.
+        // The LISTENER side comes from the shared interior-air probe (the same reading that decides the air value),
+        // so the two can no longer disagree and the "different room" muffle step can't flicker with it.
+        public static bool TryCompareOxygenRooms(Vector3D first, Vector3D second, out bool sameRoom, out string reason, long sourceEntityId = 0L)
         {
             sameRoom = false;
             reason = "unavailable";
 
             V2AudioListenerState listener = AudioEngineV2Runtime.Listener;
-            OxygenProbe firstProbe = ProbeOxygen(first, listener);
-            OxygenProbe secondProbe = ProbeOxygen(second, listener);
+            DateTime now = DateTime.UtcNow;
+            OxygenProbe firstProbe = now - _listenerProbeUtc <= TimeSpan.FromMilliseconds(400)
+                ? _listenerProbe
+                : ProbeOxygen(first, listener);
+            // Use the debounced room identity while it is valid, so a single odd reading does not change the answer.
+            if (_interiorInRoom && _interiorRoomKey != null && firstProbe.GridEntityId == _interiorGridId)
+            {
+                firstProbe.RoomKey = _interiorRoomKey;
+                firstProbe.RoomPresent = true;
+            }
+
+            OxygenProbe secondProbe;
+            if (sourceEntityId != 0L
+                && SourceRoomCache.TryGetValue(sourceEntityId, out SourceRoomEntry cached)
+                && now - cached.Utc <= SourceRoomLifetime)
+            {
+                secondProbe = cached.Probe;
+            }
+            else
+            {
+                secondProbe = ProbeOxygen(second, listener);
+                if (sourceEntityId != 0L)
+                {
+                    if (SourceRoomCache.Count > 512)
+                        SourceRoomCache.Clear();
+                    SourceRoomCache[sourceEntityId] = new SourceRoomEntry { Probe = secondProbe, Utc = now };
+                }
+            }
 
             if (!firstProbe.Available || !secondProbe.Available)
             {
@@ -532,6 +574,8 @@ namespace RealisticSoundPlus.AudioEngineV2
                 OxygenAirtightProbeCount = oxygenProbe.AirtightProbeCount,
                 OxygenLevel = oxygenProbe.LocalOxygen,
                 OxygenRoomLevel = oxygenProbe.RoomOxygen,
+                OxygenRoomFillLevel = oxygenProbe.RoomFillLevel,
+                OxygenRoomEnvironment = oxygenProbe.RoomEnvironmentOxygen,
                 OxygenProbeSource = oxygenProbe.Source,
                 OxygenGridEntityId = oxygenProbe.GridEntityId,
                 RoomName = listener.RoomName,
@@ -591,6 +635,8 @@ namespace RealisticSoundPlus.AudioEngineV2
             _latest.OxygenAirtightProbeCount = oxygenProbe.AirtightProbeCount;
             _latest.OxygenLevel = oxygenProbe.LocalOxygen;
             _latest.OxygenRoomLevel = oxygenProbe.RoomOxygen;
+            _latest.OxygenRoomFillLevel = oxygenProbe.RoomFillLevel;
+            _latest.OxygenRoomEnvironment = oxygenProbe.RoomEnvironmentOxygen;
             _latest.OxygenProbeSource = oxygenProbe.Source;
             _latest.OxygenGridEntityId = oxygenProbe.GridEntityId;
             _lastPressureRefreshUtc = now;
@@ -670,6 +716,25 @@ namespace RealisticSoundPlus.AudioEngineV2
             return best;
         }
 
+        // The air in a room, by the same rule the game uses for the character (MyCharacterOxygenComponent.UpdateOxygen):
+        // an AIRTIGHT room has its own fill level - which can be zero, e.g. a sealed but unpressurised airlock; a room
+        // that is NOT airtight has whatever the environment has. The mod used to take the larger of the two, so a
+        // sealed, empty airlock (fill 0) could still read as full of air.
+        private static float GameRoomAir(VRage.Game.ModAPI.IMyOxygenRoom room, float gridSize)
+        {
+            if (room == null)
+                return 0f;
+
+            try
+            {
+                return Clamp01(room.IsAirtight ? room.OxygenLevel(gridSize) : room.EnvironmentOxygen);
+            }
+            catch
+            {
+                return 0f;
+            }
+        }
+
         private static OxygenProbe ProbeOxygenOnGrid(Vector3D position, MyCubeGrid grid, OxygenProbe seed)
         {
             OxygenProbe probe = seed;
@@ -720,7 +785,12 @@ namespace RealisticSoundPlus.AudioEngineV2
             {
                 room = gasSystem.GetOxygenRoomForCubeGridPosition(ref cell);
                 if (room != null)
+                {
                     probe.RoomProbeCount++;
+                    probe.OwnRoomResolved = true;
+                    probe.OwnRoomAirtight = room.IsAirtight;
+                    probe.OwnRoomAir = GameRoomAir(room, grid.GridSize);
+                }
             }
             catch
             {
@@ -756,21 +826,44 @@ namespace RealisticSoundPlus.AudioEngineV2
                 return probe;
             }
 
-            probe.RoomPresent = true;
-            probe.RoomAirtight = probe.RoomAirtight || roomAtPositionAirtight || room.IsAirtight;
-            probe.RoomDirty = probe.RoomDirty || room.IsDirty;
-            probe.RoomKey = probe.RoomKey ?? room;
+            // Resolve THE listener's room and take airtightness and air from that one room only: the room its own cell
+            // belongs to; or, when that cell holds a block, the most common surrounding room; or failing both, the
+            // room found through the oxygen block at the position.
+            VRage.Game.ModAPI.IMyOxygenRoom listenerRoom = room;
+            bool listenerRoomAirtight;
+            float listenerRoomAir;
+            if (probe.OwnRoomResolved)
+            {
+                listenerRoomAirtight = probe.OwnRoomAirtight;
+                listenerRoomAir = probe.OwnRoomAir;
+            }
+            else if (probe.TallyRoomA != null)
+            {
+                bool useB = probe.TallyCountB > probe.TallyCountA;
+                listenerRoom = (useB ? probe.TallyRoomB : probe.TallyRoomA) as VRage.Game.ModAPI.IMyOxygenRoom ?? room;
+                listenerRoomAirtight = useB ? probe.TallyAirtightB : probe.TallyAirtightA;
+                listenerRoomAir = useB ? probe.TallyAirB : probe.TallyAirA;
+            }
+            else
+            {
+                listenerRoomAirtight = room.IsAirtight;
+                listenerRoomAir = GameRoomAir(room, grid.GridSize);
+            }
 
-            float roomOxygen = 0f;
+            probe.RoomPresent = true;
+            probe.RoomAirtight = listenerRoomAirtight || probe.RoomAtPositionAirtight;
+            probe.RoomDirty = probe.RoomDirty || room.IsDirty;
+            probe.RoomKey = probe.RoomKey ?? listenerRoom;
+            probe.RoomOxygen = listenerRoomAir;
             try
             {
-                roomOxygen = Clamp01(Math.Max(room.EnvironmentOxygen, room.OxygenLevel(grid.GridSize)));
+                probe.RoomFillLevel = Clamp01(listenerRoom.OxygenLevel(grid.GridSize));
+                probe.RoomEnvironmentOxygen = Clamp01(listenerRoom.EnvironmentOxygen);
             }
             catch
             {
             }
 
-            probe.RoomOxygen = Math.Max(probe.RoomOxygen, roomOxygen);
             return probe;
         }
 
@@ -908,21 +1001,43 @@ namespace RealisticSoundPlus.AudioEngineV2
                         probe.RoomKey = probe.RoomKey ?? candidate;
                         room = room ?? candidate;
 
-                        bool candidateAirtight = cellAirtight || candidate.IsAirtight;
-                        probe.RoomAirtight |= candidateAirtight;
-                        airtight |= candidateAirtight;
+                        if (candidate.IsAirtight)
+                            probe.AirtightRoomCells++;
+                        else
+                            probe.OpenRoomCells++;
+                        if (ReferenceEquals(candidate, probe.TallyRoomA))
+                            probe.TallyCountA++;
+                        else if (ReferenceEquals(candidate, probe.TallyRoomB))
+                            probe.TallyCountB++;
+                        else if (probe.TallyRoomA == null)
+                        {
+                            probe.TallyRoomA = candidate;
+                            probe.TallyCountA = 1;
+                            probe.TallyAirtightA = candidate.IsAirtight;
+                            probe.TallyAirA = GameRoomAir(candidate, gridSize);
+                        }
+                        else if (probe.TallyRoomB == null)
+                        {
+                            probe.TallyRoomB = candidate;
+                            probe.TallyCountB = 1;
+                            probe.TallyAirtightB = candidate.IsAirtight;
+                            probe.TallyAirB = GameRoomAir(candidate, gridSize);
+                        }
 
-                        try
-                        {
-                            float candidateOxygen = Clamp01(Math.Max(candidate.EnvironmentOxygen, candidate.OxygenLevel(gridSize)));
-                            probe.RoomOxygen = Math.Max(probe.RoomOxygen, candidateOxygen);
-                        }
-                        catch
-                        {
-                        }
+                        // NOTE: airtightness and air are deliberately NOT accumulated across the neighbours any more.
+                        // "Some room within a cell of me is airtight / has air" is not "my room is": standing in an
+                        // empty airlock next to a pressurised corridor read as full air, and standing in an open
+                        // hangar next to that airlock read as sealed. The listener's own room is resolved once, after
+                        // this loop, in ProbeOxygenOnGrid.
+                        airtight |= cellAirtight || candidate.IsAirtight;
                     }
                 }
             }
+
+            // When the probed cell itself holds a block (so it has no room of its own), identify the room by the
+            // MOST COMMON surrounding room rather than by whichever neighbour the loop happened to visit first.
+            if (!probe.OwnRoomResolved && probe.TallyRoomA != null)
+                probe.RoomKey = probe.TallyCountB > probe.TallyCountA ? probe.TallyRoomB : probe.TallyRoomA;
 
             if (airtight && probe.RoomKey == null)
                 probe.RoomKey = BuildCellRoomKey(gridEntityId, baseCell);
@@ -954,19 +1069,151 @@ namespace RealisticSoundPlus.AudioEngineV2
                 cell.Z);
         }
 
+        // =====================================================================================================
+        // INTERIOR AIR - the one shared answer to "what air is the listener sitting in?", read by block sounds,
+        // the player's own sounds, the reverb and the engine cabin path.
+        //
+        // The value is ROOM based: if the listener is inside an airtight room it is that room's fill level
+        // (never below the outside air); otherwise it is the outside air. What changed is how "inside an airtight
+        // room" is decided. It used to require a single-cell test at the listener's exact cell
+        // (IsRoomAtPositionAirtight), which is false for ANY cell that contains a block - so walking past a
+        // catwalk, a prop or a door flipped a fully pressurised interior to vacuum and back, frame by frame
+        // (logged: room airtight with O2 0.99 in 80/80 samples, yet air = 0 in 19 of them, 37 flips in 3 minutes).
+        // Membership now uses the room the cell belongs to, or - when the cell holds a block - the majority of the
+        // surrounding cells; the decision must persist for a short dwell before it switches; and the value itself
+        // is slew-limited, so nothing downstream ever sees a 0 <-> 1 step.
+        // =====================================================================================================
+        private static readonly TimeSpan InteriorDecisionDwell = TimeSpan.FromMilliseconds(250);
+        // Rate limit: V2AirPressure.MaxChangePerSecond (setting Pressure Change Time). _interiorAir is the limited
+        // value; _interiorAirRaw is the reading it is following (logged so the two can be compared).
+        private static float _interiorAirRaw;
+        private static bool _interiorInRoom;
+        private static bool _interiorDecisionPending;
+        private static DateTime _interiorPendingSinceUtc = DateTime.MinValue;
+        private static float _interiorAir = -1f;             // < 0 = not yet evaluated this session
+        private static DateTime _interiorAirUtc = DateTime.MinValue;
+        private static object _interiorRoomKey;
+        private static long _interiorGridId;
+        private static OxygenProbe _listenerProbe;
+        private static DateTime _listenerProbeUtc = DateTime.MinValue;
+
+        // Is the probed point inside an airtight room? Robust to the point's own cell being occupied by a block.
+        private static bool IsInsideAirtightRoom(OxygenProbe probe)
+        {
+            if (!probe.RoomPresent)
+                return false;
+
+            if (probe.OwnRoomResolved)
+                return probe.OwnRoomAirtight;
+
+            // The cell holds a block: go by the cells around it. Deep inside a ship nearly all of them are the
+            // interior room; standing on the outside of a hull they are the open exterior (the pressurised room is
+            // on the far side of the wall, outside this 3x3x3 neighbourhood).
+            return probe.AirtightRoomCells >= 3 && probe.AirtightRoomCells > probe.OpenRoomCells;
+        }
+
         private static float ResolveLocalAtmosphere(float externalAtmosphere, OxygenProbe oxygenProbe, V2AudioListenerState listener)
         {
             externalAtmosphere = Clamp01(externalAtmosphere);
             float localOxygen = Clamp01(oxygenProbe.LocalOxygen);
             float roomOxygen = Clamp01(oxygenProbe.RoomOxygen);
+            DateTime now = DateTime.UtcNow;
 
-            if (oxygenProbe.RoomPresent && (listener.InsideShip || oxygenProbe.RoomAtPositionAirtight))
-                return Math.Max(externalAtmosphere, Math.Max(localOxygen, roomOxygen));
+            bool inRoomNow = oxygenProbe.RoomPresent
+                && (listener.InsideShip || oxygenProbe.RoomAtPositionAirtight || IsInsideAirtightRoom(oxygenProbe));
+            float rawAir = inRoomNow
+                ? Math.Max(externalAtmosphere, Math.Max(localOxygen, roomOxygen))
+                : (oxygenProbe.ExactLocalOxygenAvailable ? Math.Max(externalAtmosphere, localOxygen) : externalAtmosphere);
 
-            if (oxygenProbe.ExactLocalOxygenAvailable)
-                return Math.Max(externalAtmosphere, localOxygen);
+            _listenerProbe = oxygenProbe;
+            _listenerProbeUtc = now;
 
-            return externalAtmosphere;
+            if (_interiorAir < 0f)
+            {
+                // First evaluation of the session: adopt it outright.
+                _interiorInRoom = inRoomNow;
+                _interiorDecisionPending = false;
+                _interiorAir = rawAir;
+                _interiorAirRaw = rawAir;
+                _interiorAirUtc = now;
+            }
+            else if (inRoomNow != _interiorInRoom)
+            {
+                if (!_interiorDecisionPending)
+                {
+                    _interiorDecisionPending = true;
+                    _interiorPendingSinceUtc = now;
+                }
+                else if (now - _interiorPendingSinceUtc >= InteriorDecisionDwell)
+                {
+                    _interiorInRoom = inRoomNow;
+                    _interiorDecisionPending = false;
+                }
+            }
+            else
+            {
+                _interiorDecisionPending = false;
+            }
+
+            // While a switch is pending the reading disagrees with the standing decision: hold the current value
+            // rather than chase a reading that may be gone next frame.
+            float target = inRoomNow == _interiorInRoom ? rawAir : _interiorAir;
+            _interiorAirRaw = rawAir;
+            float seconds = (float)Math.Max(0.0, Math.Min(0.5, (now - _interiorAirUtc).TotalSeconds));
+            _interiorAirUtc = now;
+            // The single upstream smoothing stage: a full 0..1 swing takes at least Pressure Change Time. Slower
+            // changes (a hangar pressurising at ~0.13/s) pass through untouched; an airlock the game fills in one
+            // tick, or stepping through a door between air and vacuum, becomes a ramp.
+            float maxRate = V2AirPressure.MaxChangePerSecond(SettingsManager.Current);
+            float step = maxRate >= float.MaxValue ? 1f : maxRate * seconds;
+            float beforeStep = _interiorAir;
+            if (target > _interiorAir)
+                _interiorAir = Math.Min(target, _interiorAir + step);
+            else
+                _interiorAir = Math.Max(target, _interiorAir - step);
+            if (Math.Abs(_interiorAir - beforeStep) > 0.0005f)
+                _interiorAirMovedUtc = now;
+
+            if (inRoomNow == _interiorInRoom)
+            {
+                _interiorRoomKey = _interiorInRoom ? oxygenProbe.RoomKey : null;
+                _interiorGridId = _interiorInRoom ? oxygenProbe.GridEntityId : 0L;
+            }
+
+            return Clamp01(_interiorAir);
+        }
+
+        // The shared interior-air state, for systems outside this class (engine cabin path, listener mode).
+        // inAirtightRoom = the debounced membership decision; gridId = the grid that room belongs to.
+        public static bool TryGetInteriorAir(out float air, out bool inAirtightRoom, out long gridId)
+        {
+            air = _interiorAir < 0f ? 0f : Clamp01(_interiorAir);
+            inAirtightRoom = _interiorInRoom;
+            gridId = _interiorGridId;
+            return _interiorAir >= 0f && DateTime.UtcNow - _interiorAirUtc <= TimeSpan.FromSeconds(2);
+        }
+
+        // True while the rate-limited pressure is moving (and for a moment after). The pressure ramp IS the smoothing
+        // for a pressure change, so the per-voice smoothing downstream follows it closely instead of adding its own
+        // second or more on top (which made a vent take 4 s to reach its vacuum tone after a 1.5 s ramp).
+        private static DateTime _interiorAirMovedUtc = DateTime.MinValue;
+        public static bool ListenerAirMoving => DateTime.UtcNow - _interiorAirMovedUtc < TimeSpan.FromMilliseconds(400);
+
+        // The reading the rate limiter is following, for the session log.
+        public static float ListenerAirRaw => Clamp01(_interiorAirRaw);
+
+        private static void ResetInteriorAir()
+        {
+            _interiorInRoom = false;
+            _interiorDecisionPending = false;
+            _interiorPendingSinceUtc = DateTime.MinValue;
+            _interiorAir = -1f;
+            _interiorAirUtc = DateTime.MinValue;
+            _interiorRoomKey = null;
+            _interiorGridId = 0L;
+            _listenerProbe = default(OxygenProbe);
+            _listenerProbeUtc = DateTime.MinValue;
+            SourceRoomCache.Clear();
         }
 
         private static void LogOxygenSealState(
@@ -1475,7 +1722,12 @@ namespace RealisticSoundPlus.AudioEngineV2
             if (_envMap == null || _envMapCellCount == 0 || _envMapDebugPosition == Vector3D.Zero)
                 return;
 
-            Vector3D origin = _envMapDebugPosition;
+            // Draw around where the listener is NOW, not where the last probe ran. The map itself is direction-based
+            // (it travels with the listener); only this overlay was pinned to the probe's world position, which is up
+            // to a second old - at 390 m/s the dome appeared to fly off behind and then jump back on every probe.
+            Vector3D origin = AudioEngineV2Runtime.Listener.Position != Vector3D.Zero
+                ? AudioEngineV2Runtime.Listener.Position
+                : _envMapDebugPosition;
             Vector3D up = _envMapDebugUp;
             Vector3D right = _envMapDebugRight;
             Vector3D forward = _envMapDebugForward;
@@ -2931,21 +3183,41 @@ namespace RealisticSoundPlus.AudioEngineV2
                 Source = "none"
             };
 
-            if (probe == null || probe.Rays <= 0)
+            if (probe == null)
                 return estimate;
+
+            // Enclosed cockpit, camera inside: the rays cannot measure it (they do not register the cockpit's own
+            // walls - at Pete's mark the median hit from a one-seat cockpit was 8.9 m away), so its size comes from
+            // the cockpit block itself. cabin = 0..1 slewed blend; 0 everywhere else, including the outside camera.
+            float cabin = V2PlayerFilterRuntime.TryGetCockpitCabin(settings, out float cabinRadius, out float cabinNear, out float cabinFar);
 
             bool sealedRoom = oxygenProbe.RoomPresent && oxygenProbe.RoomAirtight;
-            List<float> distances = probe.GetRoomDistances(sealedRoom);
-            if (distances.Count == 0)
+            // Size the space from rays that actually HIT something. A ray that reaches the ray limit without hitting
+            // never comes back: it is an opening (closedFraction / aperture absorption below), not a wall at the
+            // limit. Counting misses as walls at full ray length made any half-open place - flat ground under open
+            // sky above all - a cavern as wide as the ray length with a 14-16 s decay.
+            List<float> distances = probe.Rays > 0 ? probe.GetHitDistances() : new List<float>();
+            if (distances.Count == 0 && cabin <= 0.001f)
                 return estimate;
 
-            distances.Sort();
-            float near = PercentileSorted(distances, 0.20f);
-            float median = PercentileSorted(distances, 0.50f);
-            float p75 = PercentileSorted(distances, 0.75f);
-            float p90 = PercentileSorted(distances, 0.90f);
-            float mean = probe.DistanceSum / Math.Max(1, probe.Rays);
-            float closedFraction = probe.Hits / (float)Math.Max(1, probe.Rays);
+            float near, median, p75, p90, mean, closedFraction;
+            if (distances.Count > 0)
+            {
+                distances.Sort();
+                near = PercentileSorted(distances, 0.20f);
+                median = PercentileSorted(distances, 0.50f);
+                p75 = PercentileSorted(distances, 0.75f);
+                p90 = PercentileSorted(distances, 0.90f);
+                mean = probe.HitDistanceSum / Math.Max(1, probe.Hits);
+                closedFraction = probe.Hits / (float)Math.Max(1, probe.Rays);
+            }
+            else
+            {
+                near = cabinNear;
+                median = p75 = p90 = mean = cabinFar;
+                closedFraction = 1f;
+            }
+
             float radius = Clamp(p75 * 0.45f + p90 * 0.35f + median * 0.20f, 0.8f, Math.Max(1f, rayLength));
 
             // Sealed-room geometry override (V2GridStructureProbe): where the gas system has an exact airtight
@@ -2968,8 +3240,19 @@ namespace RealisticSoundPlus.AudioEngineV2
                 sealedGeoApplied = true;
             }
 
+            if (cabin > 0.001f)
+            {
+                radius = Lerp(radius, cabinRadius, cabin);
+                near = Lerp(near, cabinNear, cabin);
+                median = Lerp(median, cabinFar, cabin);
+                p75 = Lerp(p75, cabinFar, cabin);
+                p90 = Lerp(p90, cabinFar, cabin);
+                mean = Lerp(mean, cabinFar, cabin);
+                closedFraction = Lerp(closedFraction, 1f, cabin);
+            }
+
             float roomSize = NormalizeRoomRadius(radius, rayLength);
-            bool usable = sealedRoom || probe.Hits >= Math.Max(8, probe.Rays / 3);
+            bool usable = sealedRoom || cabin > 0.5f || probe.Hits >= Math.Max(8, probe.Rays / 3);
             if (!usable)
                 return estimate;
 
@@ -2980,6 +3263,8 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             // Sabine sphere simplification: RT60 = 0.161 * V / (S * a), and V / S is radius / 3.
             float surfaceAbsorption = Clamp(0.115f + hitSpread * 0.025f, 0.08f, 0.18f);
+            // A cockpit is seat, padding and a body filling most of the space: the absorbent end of the range.
+            surfaceAbsorption = Lerp(surfaceAbsorption, 0.18f, cabin);
             float apertureAbsorption = sealedRoom ? 0f : openFraction * 0.72f;
             float absorption = Clamp(surfaceAbsorption + apertureAbsorption, 0.035f, 0.95f);
             float rt60 = 0.0537f * radius / absorption;
@@ -3000,7 +3285,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             float tailGain = 1f + rt60 * 1.15f + roomSize * 3.5f - openFraction * 14f;
 
             estimate.Available = true;
-            estimate.Source = sealedGeoApplied ? "sealed-geo" : (sealedRoom ? "sealed-ray" : "ray");
+            estimate.Source = cabin > 0.5f ? "cockpit" : (sealedGeoApplied ? "sealed-geo" : (sealedRoom ? "sealed-ray" : "ray"));
             estimate.Rays = probe.Rays;
             estimate.Hits = probe.Hits;
             estimate.OpenRays = probe.OpenRays;
@@ -3094,7 +3379,6 @@ namespace RealisticSoundPlus.AudioEngineV2
         private sealed class RoomRayAccumulator
         {
             private readonly List<float> _hitDistances = new List<float>(64);
-            private readonly List<float> _roomDistances = new List<float>(64);
             private readonly float _rayLength;
 
             public RoomRayAccumulator(float rayLength)
@@ -3105,7 +3389,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             public int Rays;
             public int Hits;
             public int OpenRays;
-            public float DistanceSum;
+            public float HitDistanceSum;
 
             public void Add(bool available, bool hit, float distance)
             {
@@ -3113,30 +3397,23 @@ namespace RealisticSoundPlus.AudioEngineV2
                     return;
 
                 Rays++;
-                float safeDistance = Clamp(distance, 0.35f, _rayLength);
-                if (hit)
+                if (!hit)
                 {
-                    Hits++;
-                    _hitDistances.Add(safeDistance);
-                }
-                else
-                {
+                    // Reached the ray limit without hitting: an opening. It counts toward Rays (so it lowers the
+                    // closed fraction) but contributes no distance - nothing comes back from it.
                     OpenRays++;
-                    safeDistance = _rayLength;
+                    return;
                 }
 
-                DistanceSum += safeDistance;
-                _roomDistances.Add(safeDistance);
+                float safeDistance = Clamp(distance, 0.35f, _rayLength);
+                Hits++;
+                HitDistanceSum += safeDistance;
+                _hitDistances.Add(safeDistance);
             }
 
-            public List<float> GetRoomDistances(bool sealedRoom)
+            public List<float> GetHitDistances()
             {
-                if (sealedRoom)
-                    return new List<float>(_hitDistances);
-
-                return _hitDistances.Count >= Math.Max(6, Rays / 3)
-                    ? new List<float>(_roomDistances)
-                    : new List<float>(_hitDistances);
+                return new List<float>(_hitDistances);
             }
         }
 
@@ -3211,6 +3488,25 @@ namespace RealisticSoundPlus.AudioEngineV2
             public VRage.Game.ModAPI.IMyCubeGrid Grid;
             public Vector3I Cell;
             public bool CellResolved;
+            // Room MEMBERSHIP (is the probed point inside an airtight room?) - see IsInsideAirtightRoom.
+            public bool OwnRoomResolved;   // the probed cell itself belongs to a room
+            public bool OwnRoomAirtight;   // ...and that room is airtight
+            public int AirtightRoomCells;  // of the 26 surrounding cells: how many lie in an airtight room
+            public int OpenRoomCells;      // ...and how many lie in a non-airtight room (the outside, a breached room)
+            public object TallyRoomA;      // the two most common surrounding rooms, for a stable room identity
+            public object TallyRoomB;
+            public int TallyCountA;
+            public int TallyCountB;
+            // Air of each candidate room by the GAME'S rule (see GameRoomAir), so the room finally chosen as "the
+            // listener's room" supplies its own air instead of the maximum over everything nearby.
+            public float OwnRoomAir;
+            public float TallyAirA;
+            public float TallyAirB;
+            public bool TallyAirtightA;
+            public bool TallyAirtightB;
+            // Raw values of the chosen room, for the log: fill level (OxygenLevel) and EnvironmentOxygen.
+            public float RoomFillLevel;
+            public float RoomEnvironmentOxygen;
         }
 
         private enum CastRayMode

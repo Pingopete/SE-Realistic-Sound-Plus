@@ -120,6 +120,14 @@ namespace RealisticSoundPlus.AudioEngineV2
                 Flush();
         }
 
+        public static void FlushNow()
+        {
+            if (_disabled)
+                return;
+
+            Flush();
+        }
+
         private static void Flush()
         {
             string payload;

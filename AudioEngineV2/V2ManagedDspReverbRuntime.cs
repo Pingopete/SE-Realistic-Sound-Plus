@@ -1584,11 +1584,9 @@ namespace RealisticSoundPlus.AudioEngineV2
             if (pressure >= 0.995f)
                 return parameters;
 
-            float pressureCurve = (float)Math.Sqrt(Clamp01(pressure));
-            float vacuumToneHz = 650f;
-            float hfLossDb = (1f - pressureCurve) * 36f;
-            parameters.ToneHz = Clamp(vacuumToneHz + (parameters.ToneHz - vacuumToneHz) * pressureCurve, 500f, 20000f);
-            parameters.HighFrequencyDb = Clamp(parameters.HighFrequencyDb - hfLossDb, -60f, 0f);
+            // Shared pressure tone curve (V2AirPressure) - the reverb used its own square-root curve, a 650 Hz floor
+            // and an extra high-frequency loss.
+            parameters.ToneHz = Clamp(V2AirPressure.ToneCutoff(pressure, parameters.ToneHz, settings), 500f, 20000f);
             parameters.Source = string.IsNullOrWhiteSpace(parameters.Source)
                 ? "pressure"
                 : parameters.Source + "+p" + pressure.ToString("0.00", CultureInfo.InvariantCulture);
@@ -1600,8 +1598,12 @@ namespace RealisticSoundPlus.AudioEngineV2
             if (settings != null && settings.PlayerFilterAtmosphereOverrideEnabled)
                 return Clamp01(settings.PlayerFilterAtmosphereOverride);
 
+            // The air the LISTENER is in. Seated in an enclosed cockpit with the camera inside, that is the cabin
+            // (x the Cockpit Cabin Air setting) even where the room-based value reads vacuum - otherwise the cabin
+            // reverb would be cut to its vacuum level and never be heard.
+            float cabinAir = V2PlayerFilterRuntime.ResolveCockpitCabinAir(settings);
             if (V2PlayerEnvironmentTelemetry.TryGetLatest(out V2PlayerEnvironmentSample sample))
-                return Clamp01(sample.LocalAtmosphere);
+                return Clamp01(Math.Max(sample.LocalAtmosphere, cabinAir));
 
             return 1f;
         }

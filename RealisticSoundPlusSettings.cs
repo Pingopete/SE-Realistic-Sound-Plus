@@ -42,6 +42,20 @@ namespace RealisticSoundPlus
         public float EngineFilterHullQ { get; set; } = 1.191213f;
         public float EngineFilterAirEnvironmentOcclusionContribution { get; set; } = 1f;
         public float EngineFilterEnvVolumeMuffleContribution { get; set; } = 0f;
+        // 0 = air pressure is exactly the game's own air density. >0 blends toward a taller, eased copy of the same
+        // curve scaled to each body's own atmosphere height (see ExteriorSoundTransmission.ComputePlanetPressure).
+        public float AtmosphereLeadIn { get; set; } = 0f;
+        // The shared pressure stage (AudioEngineV2.V2AirPressure): level = pressure ^ curve; tone sweeps evenly in
+        // octaves from the floor up to clear; a full 0..1 pressure swing takes at least PressureChangeSeconds.
+        public float PressureLevelCurve { get; set; } = 1f;
+        public float PressureToneFloor { get; set; } = 80f;
+        public float PressureChangeSeconds { get; set; } = 1.5f;
+        // Corrects the one-frame camera lag for the listener and for the engine's 3D emitter positions (see
+        // V2AudioListenerState.ResolveListenerPosition / EmitterPositionLagPatch). Off = the game's raw positions.
+        public bool MotionLagCompensationEnabled { get; set; } = true;
+        // How much of the ship's structure-borne engine sound reaches you through the AIR of a pressurised interior,
+        // relative to direct feet/seat contact (1 = the same). See V2EngineFilterModel.ResolveHullCoupling.
+        public float EngineFilterCabinAirWeight { get; set; } = 1f;
         public float EngineFilterInteriorMaxFrequency { get; set; } = 8000f;
         public float EngineFilterVacuumContactFrequency { get; set; } = 20.2895f;
         public float PlayerEnvRayLength { get; set; } = 27.8737087f;
@@ -118,6 +132,20 @@ namespace RealisticSoundPlus
         public float PlayerFilterEnvironmentMinGain { get; set; } = 0f;
         public float PlayerFilterEnvironmentMuffledFrequency { get; set; } = 5f;
         public float PlayerFilterBlockMuffledFrequency { get; set; } = 5f;
+        // Structure-borne path for block sounds (drills, machines) on a hull the listener is coupled to.
+        public float PlayerFilterBlockHullWeight { get; set; } = 0.35f;
+        public float PlayerFilterBlockHullFrequency { get; set; } = 160f;
+        public float PlayerFilterBlockHullRange { get; set; } = 30f;
+        // Hull -> body leg (seat / feet): what is left of a machine's sound in vacuum.
+        public float PlayerFilterBlockContactWeight { get; set; } = 0.25f;
+        public float PlayerFilterBlockContactFrequency { get; set; } = 80f;
+        // Seated in an enclosed cockpit, camera inside: air level the player's own sounds (menu, suit) are heard in.
+        public float PlayerFilterCockpitCabinAir { get; set; } = 1f;
+        // Governed block sounds: always the arcade recording and no game filter effect (see BlockCueSelectionPatch).
+        // XML-only escape hatch; false hands cue and effect selection back to the game.
+        public bool PlayerFilterBlockUnifiedCue { get; set; } = true;
+        // Low-pass added to block sounds while the helmet is closed (the game's own helmet filter is 1800 Hz).
+        public float PlayerFilterHelmetCutoff { get; set; } = 1800f;
         public float PlayerFilterMuffledFrequency { get; set; } = 10.8494892f;
         public float PlayerFilterBlockRange { get; set; } = 100f;
         public float PlayerFilterBlockRangeScale { get; set; } = 1f;
@@ -431,6 +459,18 @@ namespace RealisticSoundPlus
                 case "engineenvvolumemuffle":
                 case "enginevolumeenvocclusion":
                 case "airenvvolumeocclusion": value = settings.EngineFilterEnvVolumeMuffleContribution; return true;
+                case "atmosphereleadin":
+                case "atmleadin":
+                case "leadin": value = settings.AtmosphereLeadIn; return true;
+                case "pressurelevel":
+                case "pressurecurve": value = settings.PressureLevelCurve; return true;
+                case "pressuretonefloor":
+                case "pressurefloor": value = settings.PressureToneFloor; return true;
+                case "pressuretime":
+                case "pressuresmoothing": value = settings.PressureChangeSeconds; return true;
+                case "enginecabinair":
+                case "cabinair":
+                case "cabinairpath": value = settings.EngineFilterCabinAirWeight; return true;
                 case "engineinteriorcutoff":
                 case "enginefilterinteriorcutoff":
                 case "interiorcutoff": value = settings.EngineFilterInteriorMaxFrequency; return true;
@@ -558,6 +598,19 @@ namespace RealisticSoundPlus
                 case "windmuffledfreq": value = settings.PlayerFilterEnvironmentMuffledFrequency; return true;
                 case "playerfilterblockmufflefreq":
                 case "playerfilterblockmuffledfreq":
+                case "blockhull":
+                case "blockhullpath": value = settings.PlayerFilterBlockHullWeight; return true;
+                case "blockhullfreq":
+                case "blockhullcutoff": value = settings.PlayerFilterBlockHullFrequency; return true;
+                case "blockhullrange": value = settings.PlayerFilterBlockHullRange; return true;
+                case "blockcontact":
+                case "blockcontactpath": value = settings.PlayerFilterBlockContactWeight; return true;
+                case "blockcontactfreq":
+                case "blockcontactcutoff": value = settings.PlayerFilterBlockContactFrequency; return true;
+                case "cockpitcabinair":
+                case "cockpitair": value = settings.PlayerFilterCockpitCabinAir; return true;
+                case "helmetcutoff":
+                case "helmetfreq": value = settings.PlayerFilterHelmetCutoff; return true;
                 case "blockmufflefreq":
                 case "blockmuffledfreq":
                 case "blockcutoff":
@@ -822,6 +875,28 @@ namespace RealisticSoundPlus
                 case "airenvvolumeocclusion":
                     Current.EngineFilterEnvVolumeMuffleContribution = value;
                     break;
+                case "atmosphereleadin":
+                case "atmleadin":
+                case "leadin":
+                    Current.AtmosphereLeadIn = value;
+                    break;
+                case "pressurelevel":
+                case "pressurecurve":
+                    Current.PressureLevelCurve = value;
+                    break;
+                case "pressuretonefloor":
+                case "pressurefloor":
+                    Current.PressureToneFloor = value;
+                    break;
+                case "pressuretime":
+                case "pressuresmoothing":
+                    Current.PressureChangeSeconds = value;
+                    break;
+                case "enginecabinair":
+                case "cabinair":
+                case "cabinairpath":
+                    Current.EngineFilterCabinAirWeight = value;
+                    break;
                 case "engineinteriorcutoff":
                 case "enginefilterinteriorcutoff":
                 case "interiorcutoff":
@@ -1036,6 +1111,33 @@ namespace RealisticSoundPlus
                     break;
                 case "playerfilterblockmufflefreq":
                 case "playerfilterblockmuffledfreq":
+                case "blockhull":
+                case "blockhullpath":
+                    Current.PlayerFilterBlockHullWeight = value;
+                    break;
+                case "blockhullfreq":
+                case "blockhullcutoff":
+                    Current.PlayerFilterBlockHullFrequency = value;
+                    break;
+                case "blockhullrange":
+                    Current.PlayerFilterBlockHullRange = value;
+                    break;
+                case "blockcontact":
+                case "blockcontactpath":
+                    Current.PlayerFilterBlockContactWeight = value;
+                    break;
+                case "blockcontactfreq":
+                case "blockcontactcutoff":
+                    Current.PlayerFilterBlockContactFrequency = value;
+                    break;
+                case "cockpitcabinair":
+                case "cockpitair":
+                    Current.PlayerFilterCockpitCabinAir = value;
+                    break;
+                case "helmetcutoff":
+                case "helmetfreq":
+                    Current.PlayerFilterHelmetCutoff = value;
+                    break;
                 case "blockmufflefreq":
                 case "blockmuffledfreq":
                 case "blockcutoff":
@@ -1713,6 +1815,11 @@ namespace RealisticSoundPlus
             Current.EngineFilterHullQ = Clamp(Current.EngineFilterHullQ, AudioEngineV2.RspDynamicAudioFilters.MinFilterQ, AudioEngineV2.RspDynamicAudioFilters.MaxFilterQ);
             Current.EngineFilterAirEnvironmentOcclusionContribution = Clamp(Current.EngineFilterAirEnvironmentOcclusionContribution, 0f, 8f);
             Current.EngineFilterEnvVolumeMuffleContribution = Clamp(Current.EngineFilterEnvVolumeMuffleContribution, 0f, 8f);
+            Current.AtmosphereLeadIn = Clamp(Current.AtmosphereLeadIn, 0f, 1f);
+            Current.PressureLevelCurve = Clamp(Current.PressureLevelCurve, 0.25f, 4f);
+            Current.PressureToneFloor = Clamp(Current.PressureToneFloor, AudioEngineV2.RspDynamicAudioFilters.MinFilterFrequency, 2000f);
+            Current.PressureChangeSeconds = Clamp(Current.PressureChangeSeconds, 0f, 5f);
+            Current.EngineFilterCabinAirWeight = Clamp(Current.EngineFilterCabinAirWeight, 0f, 2f);
             Current.EngineFilterInteriorMaxFrequency = Clamp(Current.EngineFilterInteriorMaxFrequency, AudioEngineV2.RspDynamicAudioFilters.MinFilterFrequency, AudioEngineV2.RspDynamicAudioFilters.MaxFilterFrequency);
             Current.EngineFilterVacuumContactFrequency = Clamp(Current.EngineFilterVacuumContactFrequency, AudioEngineV2.RspDynamicAudioFilters.MinFilterFrequency, AudioEngineV2.RspDynamicAudioFilters.MaxFilterFrequency);
             Current.PlayerEnvRayLength = Clamp(Current.PlayerEnvRayLength, 5f, 1000f);
@@ -1762,6 +1869,13 @@ namespace RealisticSoundPlus
             Current.PlayerFilterEnvironmentMinGain = Clamp(Current.PlayerFilterEnvironmentMinGain, 0f, 0.5f);
             Current.PlayerFilterEnvironmentMuffledFrequency = Clamp(Current.PlayerFilterEnvironmentMuffledFrequency, AudioEngineV2.RspDynamicAudioFilters.MinFilterFrequency, AudioEngineV2.RspDynamicAudioFilters.MaxFilterFrequency);
             Current.PlayerFilterBlockMuffledFrequency = Clamp(Current.PlayerFilterBlockMuffledFrequency, AudioEngineV2.RspDynamicAudioFilters.MinFilterFrequency, AudioEngineV2.RspDynamicAudioFilters.MaxFilterFrequency);
+            Current.PlayerFilterBlockHullWeight = Clamp(Current.PlayerFilterBlockHullWeight, 0f, 2f);
+            Current.PlayerFilterBlockHullFrequency = Clamp(Current.PlayerFilterBlockHullFrequency, AudioEngineV2.RspDynamicAudioFilters.MinFilterFrequency, AudioEngineV2.RspDynamicAudioFilters.MaxFilterFrequency);
+            Current.PlayerFilterBlockHullRange = Clamp(Current.PlayerFilterBlockHullRange, 1f, 300f);
+            Current.PlayerFilterBlockContactWeight = Clamp(Current.PlayerFilterBlockContactWeight, 0f, 2f);
+            Current.PlayerFilterBlockContactFrequency = Clamp(Current.PlayerFilterBlockContactFrequency, AudioEngineV2.RspDynamicAudioFilters.MinFilterFrequency, AudioEngineV2.RspDynamicAudioFilters.MaxFilterFrequency);
+            Current.PlayerFilterCockpitCabinAir = Clamp(Current.PlayerFilterCockpitCabinAir, 0f, 1f);
+            Current.PlayerFilterHelmetCutoff = Clamp(Current.PlayerFilterHelmetCutoff, 100f, AudioEngineV2.RspDynamicAudioFilters.MaxFilterFrequency);
             Current.PlayerFilterMuffledFrequency = Clamp(Current.PlayerFilterMuffledFrequency, AudioEngineV2.RspDynamicAudioFilters.MinFilterFrequency, AudioEngineV2.RspDynamicAudioFilters.MaxFilterFrequency);
             Current.PlayerFilterBlockMaxRange = Clamp(Current.PlayerFilterBlockMaxRange, 1f, 150f);
             Current.PlayerFilterBlockRange = Current.PlayerFilterBlockMaxRange;

@@ -12,6 +12,10 @@ namespace RealisticSoundPlus.Patches
             ShipSeatAudioPatch.ResetRuntimeState();
             ExteriorSoundTransmission.ResetRuntimeState();
             AudioDiagnostics.ResetRuntimeState();
+            // Close out the structured session log first (coverage report for the ending session), then start a
+            // fresh file for whatever comes next. Must precede the runtime resets below so the report sees live state.
+            V2SoundLedger.OnSessionReset(reason);
+            V2SessionLog.StartNewSession(reason);
             AudioVoiceCatalog.ResetRuntimeState();
             AudioEngineV2Runtime.ResetForSession(reason);
             V2DebugLog.ResetForSession(reason);

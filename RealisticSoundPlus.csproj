@@ -11,6 +11,9 @@
     <GameBin>C:\Program Files (x86)\Steam\steamapps\common\SpaceEngineers\Bin64</GameBin>
     <PulsarLocal>C:\Users\Pete\Desktop\pulsar\Legacy\Local\RealisticSoundPlus</PulsarLocal>
     <DeployToPulsarOnBuild>true</DeployToPulsarOnBuild>
+    <!-- Hot reload: the swappable logic copy the bootstrap (HotReloadBootstrap.cs) loads from bytes. Never
+         file-locked, so it can be overwritten while the game runs. Must match BootstrapPlugin.LogicDirectory. -->
+    <RspLogicDir>$(APPDATA)\SpaceEngineers\RealisticSoundPlus\bin</RspLogicDir>
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="bin\**\*.cs" />
@@ -72,8 +75,18 @@
     </Reference>
   </ItemGroup>
   <Target Name="DeployToPulsar" AfterTargets="Build" Condition="'$(DeployToPulsarOnBuild)' == 'true'">
-    <MakeDir Directories="$(PulsarLocal)" />
-    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(PulsarLocal)\plugin.dll" />
+    <MakeDir Directories="$(PulsarLocal);$(RspLogicDir)" />
+    <!-- 1. The swappable logic copy (+ symbols for line numbers). Always succeeds, game running or not. -->
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(RspLogicDir)\RealisticSoundPlus.Logic.dll" />
+    <Copy SourceFiles="$(TargetDir)$(TargetName).pdb" DestinationFiles="$(RspLogicDir)\RealisticSoundPlus.Logic.pdb" Condition="Exists('$(TargetDir)$(TargetName).pdb')" />
+    <!-- 2. The bootstrap the loader itself loads. Locked while the game runs: that is expected (only bootstrap
+         changes need it), so do not retry and do not fail the build. -->
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(PulsarLocal)\plugin.dll" Retries="0" ContinueOnError="true">
+      <Output TaskParameter="CopiedFiles" ItemName="RspBootstrapCopied" />
+    </Copy>
+    <Message Importance="high" Text="RSP: logic deployed for hot reload -> $(RspLogicDir)\RealisticSoundPlus.Logic.dll" />
+    <Message Importance="high" Condition="'@(RspBootstrapCopied)' == ''" Text="RSP: plugin.dll is locked (game running) - bootstrap NOT updated. Fine unless HotReloadBootstrap.cs changed." />
+    <Message Importance="high" Condition="'@(RspBootstrapCopied)' != ''" Text="RSP: bootstrap deployed -> $(PulsarLocal)\plugin.dll" />
     <Copy SourceFiles="plugin.xml" DestinationFiles="$(PulsarLocal)\plugin.xml" Condition="Exists('plugin.xml')" />
     <Copy SourceFiles="manifest.xml" DestinationFiles="$(PulsarLocal)\manifest.xml" Condition="Exists('manifest.xml')" />
   </Target>

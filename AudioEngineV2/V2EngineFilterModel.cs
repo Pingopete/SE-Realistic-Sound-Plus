@@ -27,7 +27,8 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             float distance = (float)Vector3D.Distance(listenerPosition, sourcePosition);
             bool inside = listener.InsideShip;
-            bool contact = IsHullPathViable(listener, sourceGridId);
+            float hullCoupling = ResolveHullCoupling(listener, sourceGridId, settings);
+            bool contact = hullCoupling > 0.001f;
             bool fallback = listener.VanillaFallback;
             float listenerAtmosphere = ResolveCameraAtmosphere(listenerPosition);
             float sourceAtmosphere = ExteriorSoundTransmission.GetAtmosphericPressure(sourcePosition);
@@ -57,9 +58,9 @@ namespace RealisticSoundPlus.AudioEngineV2
             // step). Outside the ship the cutoff blend reduces to airCutoff, so this makes the external / 3rd-person
             // engine tone lose its highs gradually with pressure - not just fade in volume. Log-space so the sweep is
             // perceptually even; at full pressure airCutoff is unchanged, at vacuum it lands on the vacuum frequency.
-            airCutoff = LogLerpFrequency(settings.EngineFilterVacuumContactFrequency, airCutoff, airPressure);
+            airCutoff = V2AirPressure.ToneCutoff(airPressure, airCutoff, settings);
 
-            CalculatePathWeights(airPressure, airTransmission, contact, out float airWeight, out float hullWeight);
+            CalculatePathWeights(V2AirPressure.Level(airPressure, settings), airTransmission, hullCoupling, out float airWeight, out float hullWeight);
             bool fallbackAirRecovered = fallback && airWeight > 0.001f;
 
             float finalCutoff = BlendCutoffs(airCutoff, airWeight, hullCutoff, hullWeight, settings.EngineFilterVacuumContactFrequency);
@@ -118,7 +119,8 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             float distance = (float)Vector3D.Distance(listenerPosition, sourcePosition);
             bool inside = listener.InsideShip;
-            bool contact = IsHullPathViable(listener, sourceGridId);
+            float hullCoupling = ResolveHullCoupling(listener, sourceGridId, settings);
+            bool contact = hullCoupling > 0.001f;
             bool fallback = listener.VanillaFallback;
             float listenerAtmosphere = ResolveCameraAtmosphere(listenerPosition);
             float sourceAtmosphere = ExteriorSoundTransmission.GetAtmosphericPressure(sourcePosition);
@@ -129,7 +131,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                 settings.EngineFilterHullDistanceCurve,
                 distance);
             float hullDistanceGain = SixDirectionSourceModel.EvaluateDistanceGain(distance, settings.EngineFilterHullRange, settings.EngineFilterHullDistanceCurve);
-            float hullWeight = contact ? 1f : 0f;
+            float hullWeight = hullCoupling;
 
             sample = new V2EngineFilterSample
             {
@@ -151,7 +153,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                 FinalQ = settings.EngineFilterHullQ,
                 AirDistanceGain = 0f,
                 HullDistanceGain = hullDistanceGain,
-                DistanceGain = hullWeight > 0f ? hullDistanceGain : 0f,
+                DistanceGain = Clamp01(hullDistanceGain * hullWeight),
                 Inside = inside,
                 Contact = contact,
                 Fallback = fallback
@@ -173,7 +175,8 @@ namespace RealisticSoundPlus.AudioEngineV2
                 return 1f;
 
             float distance = (float)Vector3D.Distance(listenerPosition, sourcePosition);
-            bool contact = IsHullPathViable(listener, sourceGridId);
+            float hullCoupling = ResolveHullCoupling(listener, sourceGridId, settings);
+            bool contact = hullCoupling > 0.001f;
             bool fallback = listener.VanillaFallback;
             float listenerAtmosphere = ResolveCameraAtmosphere(listenerPosition);
             float sourceAtmosphere = ExteriorSoundTransmission.GetAtmosphericPressure(sourcePosition);
@@ -182,7 +185,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             float airPressure = Clamp01(Math.Min(listenerAtmosphere, sourceAtmosphere));
             float airTransmission = ResolveEnvironmentAirTransmission(settings, sourceAtmosphere, airPressure, out _, out _);
 
-            CalculatePathWeights(airPressure, airTransmission, contact, out float airWeight, out float hullWeight);
+            CalculatePathWeights(airPressure, airTransmission, hullCoupling, out float airWeight, out float hullWeight);
             float airDistanceGain = SixDirectionSourceModel.EvaluateDistanceGain(distance, settings.EngineFilterAirRange, settings.EngineFilterAirDistanceCurve);
             float hullDistanceGain = SixDirectionSourceModel.EvaluateDistanceGain(distance, settings.EngineFilterHullRange, settings.EngineFilterHullDistanceCurve);
             bool fallbackAirRecovered = fallback && airWeight > 0.001f;
@@ -283,6 +286,44 @@ namespace RealisticSoundPlus.AudioEngineV2
             return parent != null && !ReferenceEquals(parent, candidate) && TryResolveEntityIds(parent, depth + 1, ref sourceGridId, ref sourceEntityId);
         }
 
+        // How strongly the ship's STRUCTURE-borne engine sound reaches the listener, 0..(cabin weight).
+        //
+        // Hull vibration gets to your ears two ways:
+        //   contact - through your feet or the seat (the only way in vacuum / a depressurised compartment);
+        //   cabin   - the hull re-radiates into the air of a pressurised interior, and you hear it through that air
+        //             whether or not you are touching anything.
+        // The model used to have only the first, as an on/off switch: hull path = 1 with contact, 0 without. In space
+        // the exterior air path is always 0, so one jump inside a fully pressurised ship took the engines from full
+        // to silent and back. Now the coupling is the larger of a CONTINUOUS contact level (short attack, longer
+        // release) and the cabin term (interior air x the Cabin Air Path setting). In a pressurised interior a jump
+        // changes little or nothing; lose the air and contact matters again, exactly as before.
+        internal static float ResolveHullCoupling(V2AudioListenerState listener, long sourceGridId, RealisticSoundPlusSettings settings)
+        {
+            if (sourceGridId == 0L)
+                return 0f;
+
+            if (IsOutsideSeatCamera(listener))
+                return 0f;
+
+            float contact = 0f;
+            if (listener.SeatedInShip && listener.InsideShip && listener.GridEntityId != 0L && AreGridsAudioCoupled(sourceGridId, listener.GridEntityId))
+                contact = 1f;
+            else if (listener.ContactLevel > 0.001f && listener.ContactLevelGridId != 0L && AreGridsAudioCoupled(sourceGridId, listener.ContactLevelGridId))
+                contact = Clamp01(listener.ContactLevel);
+
+            float cabin = 0f;
+            float cabinWeight = settings != null ? settings.EngineFilterCabinAirWeight : 0f;
+            if (cabinWeight > 0f
+                && V2PlayerEnvironmentTelemetry.TryGetInteriorAir(out float interiorAir, out bool inAirtightRoom, out long roomGridId)
+                && inAirtightRoom && roomGridId != 0L && interiorAir > 0.001f
+                && AreGridsAudioCoupled(sourceGridId, roomGridId))
+            {
+                cabin = interiorAir * cabinWeight;
+            }
+
+            return Math.Min(2f, Math.Max(contact, cabin));
+        }
+
         private static bool IsHullPathViable(V2AudioListenerState listener, long sourceGridId)
         {
             if (sourceGridId == 0L)
@@ -298,6 +339,32 @@ namespace RealisticSoundPlus.AudioEngineV2
                 && listener.InsideShip
                 && listener.GridEntityId != 0L
                 && AreGridsAudioCoupled(sourceGridId, listener.GridEntityId);
+        }
+
+        // The two ways a hull carries a sound on sourceGridId to the listener, each 0..1:
+        //   contact - straight into the body: seated in the ship (1) or feet on it (the continuous contact level).
+        //   room    - the hull radiating into the air AROUND the listener: 1 inside an airtight room of that ship
+        //             (even while floating), otherwise the same as contact (standing on / seated in it, where the
+        //             surrounding air is whatever is there). The caller scales this leg by that air's pressure.
+        // Both are 0 from the outside seat camera and for a grid the listener is not coupled to.
+        internal static void ResolveHullLegs(V2AudioListenerState listener, long sourceGridId, out float contact, out float room)
+        {
+            contact = 0f;
+            room = 0f;
+            if (sourceGridId == 0L || IsOutsideSeatCamera(listener))
+                return;
+
+            if (listener.SeatedInShip && listener.InsideShip && listener.GridEntityId != 0L && AreGridsAudioCoupled(sourceGridId, listener.GridEntityId))
+                contact = 1f;
+            else if (listener.ContactLevel > 0.001f && listener.ContactLevelGridId != 0L && AreGridsAudioCoupled(sourceGridId, listener.ContactLevelGridId))
+                contact = Clamp01(listener.ContactLevel);
+
+            room = contact;
+            if (V2PlayerEnvironmentTelemetry.TryGetInteriorAir(out _, out bool inAirtightRoom, out long roomGridId)
+                && inAirtightRoom && roomGridId != 0L && AreGridsAudioCoupled(sourceGridId, roomGridId))
+            {
+                room = 1f;
+            }
         }
 
         private static bool IsOutsideSeatCamera(V2AudioListenerState listener)
@@ -441,10 +508,10 @@ namespace RealisticSoundPlus.AudioEngineV2
             return Lerp(nearFrequency, farFrequency, shaped);
         }
 
-        private static void CalculatePathWeights(float airPressure, float airTransmission, bool hullContact, out float airWeight, out float hullWeight)
+        private static void CalculatePathWeights(float airPressure, float airTransmission, float hullCoupling, out float airWeight, out float hullWeight)
         {
             airWeight = Clamp01(airPressure) * Clamp01(airTransmission);
-            hullWeight = hullContact ? 1f : 0f;
+            hullWeight = Math.Max(0f, hullCoupling);
         }
 
         // The env muffle no longer rides the air/hull WEIGHT blend - that was a no-op without hull contact and only
@@ -464,7 +531,7 @@ namespace RealisticSoundPlus.AudioEngineV2
         {
             active = false;
             float scalar = settings?.EngineFilterAirEnvironmentOcclusionContribution ?? 0f;
-            if (scalar <= 0f || airPressure <= 0.01f)
+            if (scalar <= 0f || airPressure <= 0f)
                 return 0f;
 
             if (!V2PlayerEnvironmentTelemetry.TryGetLatest(out V2PlayerEnvironmentSample env))
@@ -481,7 +548,7 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static float ResolveEngineEnvVolumeMuffle(RealisticSoundPlusSettings settings, float airPressure)
         {
             float scalar = settings?.EngineFilterEnvVolumeMuffleContribution ?? 0f;
-            if (scalar <= 0f || airPressure <= 0.01f)
+            if (scalar <= 0f || airPressure <= 0f)
                 return 0f;
 
             if (!V2PlayerEnvironmentTelemetry.TryGetLatest(out V2PlayerEnvironmentSample env))
@@ -541,9 +608,9 @@ namespace RealisticSoundPlus.AudioEngineV2
             hullWeight = Math.Max(0f, hullWeight);
             float airContribution = Clamp01(airDistanceGain * airWeight);
             float hullContribution = Clamp01(hullDistanceGain * hullWeight);
-            if (airContribution <= 0.001f && hullContribution <= 0.001f && contact)
-                return hullDistanceGain;
-
+            // (An old special case returned the raw hull gain when both contributions were ~0 with contact. With a
+            // binary hull weight it was a no-op; with a continuous coupling it would jump the level as the coupling
+            // faded through zero, so the blend below is used throughout.)
             return Clamp01(1f - (1f - airContribution) * (1f - hullContribution));
         }
 

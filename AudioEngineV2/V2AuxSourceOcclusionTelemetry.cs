@@ -526,7 +526,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             string roomComparison = "none";
             if (V2PlayerEnvironmentTelemetry.TryGetLatest(out V2PlayerEnvironmentSample playerSample))
             {
-                roomComparisonAvailable = V2PlayerEnvironmentTelemetry.TryCompareOxygenRooms(listener, source, out sameOxygenRoom, out roomComparison);
+                roomComparisonAvailable = V2PlayerEnvironmentTelemetry.TryCompareOxygenRooms(listener, source, out sameOxygenRoom, out roomComparison, sourceEntityId);
                 bool sourceOutsidePlayerRoom = roomComparisonAvailable && !sameOxygenRoom;
                 isSealed = playerSample.SealedEstimate && sourceOutsidePlayerRoom;
             }
@@ -855,7 +855,9 @@ namespace RealisticSoundPlus.AudioEngineV2
         {
             RealisticSoundPlusSettings settings = SettingsManager.Current;
             float occlusionMuffling = ApplyOcclusionStrength(Clamp01(continuousMuffling + (1f - continuousMuffling) * sealedExtra), settings.PlayerFilterOcclusionStrength);
-            float transmission = Clamp01((1f - occlusionMuffling) * Math.Max(0.15f, localAtmosphere));
+            // Structure / wall transmission ONLY. Air pressure is applied once, by the consumer, through
+            // V2AirPressure.Level (it used to be multiplied in here as well, with a 0.15 floor).
+            float transmission = Clamp01(1f - occlusionMuffling);
             return Clamp(rangeCompensation * transmission, 0f, 6f);
         }
 
@@ -888,6 +890,33 @@ namespace RealisticSoundPlus.AudioEngineV2
             string key = BuildPathProbeKey(cueName, source, sourceEntityId, settings);
             if (!PathProbeCache.TryGetValue(key, out PathProbeState state))
                 state = CreateDefaultPathProbe(now);
+
+            // MOVING-GRID FIX (read side): the held world points (portal / aperture / route) are stored against the
+            // source grid's matrix at the time they were computed. They were only re-projected when a FRESH probe
+            // ran; every cache hit in between returned them as stored. On a ship doing 394 m/s a point 250 ms old is
+            // ~100 m behind (more when the probe budget defers), so the portal - and with it the reposition target -
+            // trailed far behind the ship and snapped forward on each probe: the block emitters "flying off behind
+            // and respawning", pulsing in volume as they went. Bring them into the CURRENT world on every read and
+            // re-stamp the matrix. Static grids never differ, so they pay one matrix compare.
+            if (state.GridMatrixValid)
+            {
+                VRage.Game.ModAPI.IMyCubeGrid heldGrid = ResolveSourceGrid(sourceEntityId);
+                if (heldGrid != null)
+                {
+                    MatrixD currentMatrix = heldGrid.WorldMatrix;
+                    if (currentMatrix.Translation != state.GridMatrixAtStore.Translation
+                        || currentMatrix.Forward != state.GridMatrixAtStore.Forward
+                        || currentMatrix.Up != state.GridMatrixAtStore.Up)
+                    {
+                        MatrixD heldDelta = MatrixD.Invert(state.GridMatrixAtStore) * currentMatrix;
+                        state.PortalWorld = ReprojectGridPoint(state.PortalWorld, heldDelta);
+                        state.ApertureWorld = ReprojectGridPoint(state.ApertureWorld, heldDelta);
+                        state.PortalFirstHiddenWorld = ReprojectGridPoint(state.PortalFirstHiddenWorld, heldDelta);
+                        ReprojectRoute(state.AirRoute, heldDelta);
+                        state.GridMatrixAtStore = currentMatrix;
+                    }
+                }
+            }
 
             if (now - _probeBudgetWindowStartUtc >= ProbeBudgetWindow)
             {
@@ -1041,7 +1070,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                         Vector3I sealedSourceCell = sourceGrid.WorldToGridInteger(source);
                         if (V2GridStructureProbe.TryGetRoomGeometry(sourceGrid, sealedSourceCell, out V2RoomGeometry sealedSourceRoom)
                             && sealedSourceRoom.Airtight
-                            && V2PlayerEnvironmentTelemetry.TryCompareOxygenRooms(listener, source, out bool sealedSameRoom, out _)
+                            && V2PlayerEnvironmentTelemetry.TryCompareOxygenRooms(listener, source, out bool sealedSameRoom, out _, sourceEntityId)
                             && !sealedSameRoom)
                         {
                             _perfSealedShort = SaturatingIncrement(_perfSealedShort);

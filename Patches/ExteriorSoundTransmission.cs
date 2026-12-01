@@ -91,15 +91,10 @@ namespace RealisticSoundPlus.Patches
                 if (planet == null || !planet.HasAtmosphere)
                     return 0f;
 
-                // SE's physical air density is accurate but exists only across the planet's narrow (~900m) atmosphere
-                // shell - it is exactly 0 above the shell, so on its own it can't drive a GRADUAL high-altitude entry
-                // or exit (the muffle stays pinned to vacuum until the shell, then snaps). Blend it with a SYNTHETIC
-                // altitude ramp that opens over a wide band well above the shell: density wins lower down (accurate
-                // near the surface), the altitude ramp provides the gradual lead-in up high where density is still 0.
-                // max() hands off cleanly between the two. This is the single atmosphere source every audio path reads.
-                float density = Clamp01(planet.GetAirDensity(position));
-                float altitudeRamp = ComputeAltitudeAtmosphere(planet, position);
-                return Clamp01(Math.Max(density, altitudeRamp));
+                // This is the single atmosphere source every audio path reads. It is anchored to the GAME'S OWN air
+                // density - the value that drives atmospheric thruster force, parachutes, wind turbines and the
+                // character's atmosphere/void switch - so the muffle tracks what the game itself considers "air".
+                return ComputePlanetPressure(planet, position, SettingsManager.Current.AtmosphereLeadIn, out _, out _);
             }
             catch (Exception ex)
             {
@@ -111,6 +106,61 @@ namespace RealisticSoundPlus.Patches
 
                 return 0f;
             }
+        }
+
+        // Sound-ledger breakdown of GetAtmosphericPressure: the raw game values next to the number the mod derives
+        // from them, so a disagreement between "what the game says the air is" and "what the mod muffles by" is visible.
+        public struct AtmosphereDiagnosis
+        {
+            public bool HasPlanet;
+            public string PlanetName;
+            public bool HasAtmosphere;
+            public float AirDensity;        // game: planet.GetAirDensity (0..1, physical)
+            public float OxygenDensity;     // game: planet.GetOxygenForPosition
+            public double Altitude;         // metres above the planet's average radius
+            public float AtmosphereAltitude; // game: height of the atmosphere shell above the average radius
+            public float BodyDensity;       // game: the body's atmosphere density setting (surface value)
+            public float LeadIn;            // mod setting: 0 = exactly the game's density
+            public float LeadInCurve;       // mod: the taller curve the lead-in blends toward
+            public float Result;            // mod: AirDensity blended toward LeadInCurve by LeadIn, or the override
+            public bool OverrideActive;
+        }
+
+        public static AtmosphereDiagnosis Diagnose(Vector3D position)
+        {
+            AtmosphereDiagnosis diag = new AtmosphereDiagnosis
+            {
+                OverrideActive = SettingsManager.Current.V2AtmosphereOverrideEnabled,
+                Result = GetAtmosphericPressure(position)
+            };
+
+            if (position == Vector3D.Zero)
+                return diag;
+
+            try
+            {
+                MyPlanet planet = MyGamePruningStructure.GetClosestPlanet(position);
+                if (planet == null)
+                    return diag;
+
+                diag.HasPlanet = true;
+                diag.PlanetName = planet.Generator != null ? planet.Generator.Id.SubtypeName : planet.StorageName;
+                diag.HasAtmosphere = planet.HasAtmosphere;
+                diag.Altitude = (position - planet.PositionComp.GetPosition()).Length() - planet.AverageRadius;
+                diag.AtmosphereAltitude = planet.AtmosphereAltitude;
+                if (planet.HasAtmosphere)
+                {
+                    diag.OxygenDensity = planet.GetOxygenForPosition(position);
+                    diag.BodyDensity = planet.Generator != null ? planet.Generator.Atmosphere.Density : 1f;
+                    diag.LeadIn = SettingsManager.Current.AtmosphereLeadIn;
+                    ComputePlanetPressure(planet, position, diag.LeadIn, out diag.AirDensity, out diag.LeadInCurve);
+                }
+            }
+            catch
+            {
+            }
+
+            return diag;
         }
 
         private static float Lerp(float from, float to, float amount)
@@ -126,31 +176,41 @@ namespace RealisticSoundPlus.Patches
             return value >= 1f ? 1f : value;
         }
 
-        // The synthetic altitude ramp blended into GetAtmosphericPressure. Returns 1 at/below the surface and eases
-        // smoothly to 0 at AtmosphereTransitionAltitudeMeters above it, so the muffle begins opening well above SE's
-        // narrow physical air shell - giving the gradual "slowly adjusts as I enter/exit" feel the density curve
-        // alone cannot (density is 0 above the shell, so nothing can ramp there). Tunable via the const; widen it for
-        // an even more gradual transition. smoothstep so the ends ease rather than ramp linearly.
-        private const float AtmosphereTransitionAltitudeMeters = 25000f;
+        // At lead-in 1 the fade spans this many times the body's REAL atmosphere height.
+        private const float LeadInShellStretch = 3f;
 
-        private static float ComputeAltitudeAtmosphere(MyPlanet planet, Vector3D position)
+        // Air pressure at a position near a planet, 0..1.
+        //
+        //   real   = planet.GetAirDensity: full at/below the body's average radius, falling in a straight line to 0 at
+        //            the top of ITS atmosphere (AtmosphereAltitude = tallest terrain x LimitAltitude), times the body's
+        //            density. Continuous - it has no step in it. Heights differ hugely per body: ~14.4 km on an
+        //            Earth-like planet, ~1.1 km on Europa, where ordinary terrain height alone takes it from 1.0 to 0.5.
+        //   leadIn = optional, default 0 (= exactly the game's value). Blends toward a TALLER copy of the same curve
+        //            (LeadInShellStretch x the body's own shell height, eased so it lands on zero without a corner),
+        //            for a more gradual approach from space. Scaled per body, so it stays proportionate on a small moon.
+        //
+        // History: this used to be max(real, fixed 25 km ramp that was 1.0 at the surface of every body). That ramp
+        // overrode real density near any surface, so a thin/partial atmosphere read as full air and "air" extended far
+        // past the real shell (Europa: mod 0.99 where the game had 0). It was added to cure a hard cutoff that was in
+        // fact a binary pressure<=0.01 vacuum gate in the engine filter, removed in the same change.
+        private static float ComputePlanetPressure(MyPlanet planet, Vector3D position, float leadIn, out float real, out float tall)
         {
-            try
-            {
-                double altitude = (position - planet.PositionComp.GetPosition()).Length() - planet.AverageRadius;
-                if (altitude <= 0.0)
-                    return 1f;
-                if (altitude >= AtmosphereTransitionAltitudeMeters)
-                    return 0f;
+            real = Clamp01(planet.GetAirDensity(position));
+            tall = real;
+            leadIn = Clamp01(leadIn);
+            if (leadIn <= 0f)
+                return real;
 
-                float t = (float)(altitude / AtmosphereTransitionAltitudeMeters); // 0 at surface .. 1 at band top
-                float eased = t * t * (3f - 2f * t); // smoothstep
-                return Clamp01(1f - eased);
-            }
-            catch
-            {
-                return 0f;
-            }
+            float shell = planet.AtmosphereAltitude;
+            if (shell <= 0f)
+                return real;
+
+            double altitude = (position - planet.PositionComp.GetPosition()).Length() - planet.AverageRadius;
+            float bodyDensity = planet.Generator != null ? Clamp01(planet.Generator.Atmosphere.Density) : 1f;
+            float t = Clamp01((float)(altitude / (shell * LeadInShellStretch))); // 0 at/below average radius .. 1 at the stretched top
+            float eased = t * t * (3f - 2f * t); // smoothstep
+            tall = Math.Max(real, bodyDensity * (1f - eased)); // never below the real value
+            return Clamp01(real + (tall - real) * leadIn);
         }
     }
 }

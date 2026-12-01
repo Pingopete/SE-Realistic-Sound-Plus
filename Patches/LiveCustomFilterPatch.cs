@@ -25,13 +25,18 @@ namespace RealisticSoundPlus.Patches
             return method;
         }
 
-        private static void Prefix(object __0, object __1)
+        // Returns false to skip the game's filter write when the player filter owns this voice's filter
+        // (RspDynamicAudioFilters.MarkFilterOwned). The postfix below still runs either way.
+        private static bool Prefix(object __0, object __1)
         {
             if (_disabled)
-                return;
+                return true;
 
             try
             {
+                if (RspDynamicAudioFilters.ShouldSkipGameFilterWrite(__0, __1))
+                    return false;
+
                 RspDynamicAudioFilters.TryPrepareLiveCustomFilterEffect(__0, __1, SettingsManager.Current);
             }
             catch (Exception ex)
@@ -40,6 +45,8 @@ namespace RealisticSoundPlus.Patches
                 V2DebugLog.WriteEvent("live-filter-patch-failed", ex.Message);
                 MyLog.Default.WriteLine("[RealisticSoundPlus] Live custom filter patch disabled: " + ex);
             }
+
+            return true;
         }
 
         private static void Postfix(object __0)

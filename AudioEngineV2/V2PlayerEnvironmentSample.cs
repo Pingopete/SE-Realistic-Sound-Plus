@@ -39,6 +39,8 @@ namespace RealisticSoundPlus.AudioEngineV2
         public int OxygenAirtightProbeCount;
         public float OxygenLevel;
         public float OxygenRoomLevel;
+        public float OxygenRoomFillLevel;    // raw fill level of the listener's room (0 in an empty airlock)
+        public float OxygenRoomEnvironment;  // raw EnvironmentOxygen of that room
         public string OxygenProbeSource;
         public long OxygenGridEntityId;
         public string RoomName;

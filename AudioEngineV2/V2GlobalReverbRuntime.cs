@@ -413,6 +413,35 @@ namespace RealisticSoundPlus.AudioEngineV2
                 RefreshObservedVoices(audio);
         }
 
+        // Full teardown for a plugin unload / hot reload. ResetRuntimeState (below) restores the global reverb routes,
+        // but deliberately leaves the per-voice block reverbs and the block split submix attached across a normal
+        // session reset. When this ASSEMBLY is about to be replaced those must come off too, or its DSP objects would
+        // keep running on the audio thread with no managed owner. Each step is isolated so one failure can't strand
+        // the rest.
+        public static void ShutdownForUnload(string reason)
+        {
+            try
+            {
+                MyLog.Default.WriteLineAndConsole("[RealisticSoundPlus] unload: detaching " + BlockSourceReverbs.Count + " per-voice block reverb(s)");
+                RestoreBlockSourceReverb(reason);
+            }
+            catch (Exception ex)
+            {
+                MyLog.Default.WriteLine("[RealisticSoundPlus] Block source reverb teardown failed: " + ex.Message);
+            }
+
+            try
+            {
+                MyLog.Default.WriteLineAndConsole("[RealisticSoundPlus] unload: tearing down block split (routes=" + BlockSplitRoutes.Count + " submix=" + (_blockSplitSubmix != null) + " bus=" + (_blockReverbBus != null) + " effect=" + (_blockReverbEffect != null) + ")");
+                RestoreBlockSplit(reason);
+                MyLog.Default.WriteLineAndConsole("[RealisticSoundPlus] unload: block split torn down");
+            }
+            catch (Exception ex)
+            {
+                MyLog.Default.WriteLine("[RealisticSoundPlus] Block split teardown failed: " + ex.Message);
+            }
+        }
+
         public static void ResetRuntimeState()
         {
             RestoreVanillaState("runtime reset");
@@ -1166,6 +1195,20 @@ namespace RealisticSoundPlus.AudioEngineV2
             public float LastMuffle;
             public float LastVolGain;                   // last muffle volume gain (for status/diagnostics)
             public bool Initialized;                    // false until the first apply snaps the gains to target
+        }
+
+        // Sound-ledger readout: the dry/wet gains currently applied by this voice's own reverb XAPO (false = the voice
+        // carries no per-voice reverb).
+        public static bool TryGetBlockSourceDryWet(IMySourceVoice voice, out float dry, out float wet)
+        {
+            dry = 0f;
+            wet = 0f;
+            if (voice == null || !BlockSourceReverbs.TryGetValue(voice, out BlockSourceReverbState state) || state == null)
+                return false;
+
+            dry = state.CurrentDry;
+            wet = state.CurrentWet;
+            return true;
         }
 
         // Called by V2PlayerFilterRuntime once it has the per-voice block muffle and the muffle-driven volume gain
@@ -3217,10 +3260,9 @@ namespace RealisticSoundPlus.AudioEngineV2
                 object parameters = CreateReverbParameters(settings, false);
                 setParameters.Invoke(gameVoice, new object[] { ReverbEffectIndex, parameters });
 
-                object readback;
-                string readbackStatus = TryGetEffectParameters(gameVoice, out readback)
-                    ? DescribeReverbParameters(readback)
-                    : "readback-missing";
+                // Describe what was just written rather than reading it back: a parameter read straight after a
+                // write waits on the audio thread (see RspDynamicAudioFilters.TryGetLastWrittenFilter).
+                string readbackStatus = DescribeReverbParameters(parameters);
 
                 status = "direct=applied " + readbackStatus;
                 V2DebugLog.WriteEvent("global-reverb-direct", status);

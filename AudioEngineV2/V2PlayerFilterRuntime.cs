@@ -5,6 +5,8 @@ using System.Reflection;
 using System.Text;
 using RealisticSoundPlus.Patches;
 using Sandbox.Game.Entities;
+using Sandbox.Game.Entities.Cube;
+using Sandbox.Game.World;
 using Sandbox.ModAPI;
 using VRage.Audio;
 using VRageMath;
@@ -34,8 +36,82 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static DateTime _lastLogUtc = DateTime.MinValue;
         private static bool _wasEnabled;
 
+        // ---- Sound-ledger decision trail -------------------------------------------------------------------------
+        // What this runtime decided for each voice on its last pass, and WHY - including the voices it declined to
+        // touch, which previously vanished without a trace. Only recorded while the ledger is active (debug logging
+        // on), so normal play pays nothing. The classify path leaves its verdict in these thread-static scratch
+        // fields (the bind-time pre-filter can run the same classify on another thread).
+        internal struct VoiceDecision
+        {
+            public double Ts;            // V2SessionLog.Now when decided
+            public string Category;      // block | env | local | engine | ui | none
+            public string Reason;        // which rule claimed or rejected the voice
+            public string Detail;        // why that rule's calculation failed, when it did
+            public bool HasSample;       // true = the mod is controlling this voice (Sample is valid)
+            public V2PlayerFilterSample Sample;
+            public bool HasAux;          // block occlusion breakdown available
+            public V2AuxSourceOcclusionSample Aux;
+            public int WroteHz;          // last cutoff this runtime wrote to the voice (0 = none tracked)
+        }
+
+        private static readonly Dictionary<IMySourceVoice, VoiceDecision> Decisions = new Dictionary<IMySourceVoice, VoiceDecision>();
+        private static readonly List<IMySourceVoice> DecisionScratch = new List<IMySourceVoice>();
+        [ThreadStatic] private static string _dCategory;
+        [ThreadStatic] private static string _dReason;
+        [ThreadStatic] private static string _dDetail;
+        [ThreadStatic] private static bool _dHasAux;
+        [ThreadStatic] private static V2AuxSourceOcclusionSample _dAux;
+
+        public static bool TryGetDecision(IMySourceVoice voice, out VoiceDecision decision)
+        {
+            if (voice == null)
+            {
+                decision = default(VoiceDecision);
+                return false;
+            }
+
+            return Decisions.TryGetValue(voice, out decision);
+        }
+
+        public static void PurgeDecisions(double olderThanTs)
+        {
+            if (Decisions.Count == 0)
+                return;
+
+            DecisionScratch.Clear();
+            foreach (KeyValuePair<IMySourceVoice, VoiceDecision> pair in Decisions)
+            {
+                if (pair.Value.Ts < olderThanTs)
+                    DecisionScratch.Add(pair.Key);
+            }
+
+            for (int i = 0; i < DecisionScratch.Count; i++)
+                Decisions.Remove(DecisionScratch[i]);
+            DecisionScratch.Clear();
+        }
+
+        private static void RecordDecision(IMySourceVoice voice, bool hasSample, ref V2PlayerFilterSample sample)
+        {
+            VoiceDecision decision = new VoiceDecision
+            {
+                Ts = V2SessionLog.Now,
+                Category = _dCategory ?? "none",
+                Reason = _dReason ?? "?",
+                Detail = _dDetail,
+                HasSample = hasSample,
+                HasAux = hasSample && _dHasAux,
+                WroteHz = LastVoiceSignatures.TryGetValue(voice, out VoiceFilterSig sig) ? sig.FreqHz : 0
+            };
+            if (hasSample)
+                decision.Sample = sample;
+            if (decision.HasAux)
+                decision.Aux = _dAux;
+            Decisions[voice] = decision;
+        }
+
         public static void Reset()
         {
+            Decisions.Clear();
             ClearTrackedVoices();
             LastVoiceSignatures.Clear();
             FilterSmoothingStates.Clear();
@@ -77,6 +153,16 @@ namespace RealisticSoundPlus.AudioEngineV2
             }
 
             _wasEnabled = true;
+            UpdateHelmetBlend(now);
+            try
+            {
+                var detector = MySession.Static?.LocalCharacter?.AtmosphereDetectorComp;
+                RspDynamicAudioFilters.GameListenerInVoid = detector != null && detector.InVoid;
+            }
+            catch
+            {
+            }
+
             ProcessVoices(played.Sound, settings, now);
             if (ShouldProcessHudVoices(settings))
                 ProcessVoices(played.Hud, settings, now);
@@ -238,6 +324,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             if (voices == null || voices.Count == 0)
                 return;
 
+            bool ledger = V2SoundLedger.Active;
             for (int i = 0; i < voices.Count; i++)
             {
                 IMySourceVoice voice = voices[i];
@@ -253,11 +340,43 @@ namespace RealisticSoundPlus.AudioEngineV2
                 float score = Math.Max(0f, voice.Volume * baseMultiplier);
                 bool possibleEnvironment = settings.PlayerFilterEnvironmentEnabled && V2AuxCueClassifier.IsEnvironmentCue(cueName);
                 if (string.IsNullOrWhiteSpace(cueName) || cueName == "NullOrEmpty" || (score <= 0.001f && !possibleEnvironment))
+                {
+                    if (ledger)
+                    {
+                        _dCategory = "none";
+                        _dReason = "zero-volume";
+                        _dDetail = null;
+                        V2PlayerFilterSample none = default(V2PlayerFilterSample);
+                        RecordDecision(voice, false, ref none);
+                    }
                     continue;
+                }
 
                 if (!TryClassifyAndCalculate(voice, cueName, score, settings, out V2PlayerFilterSample sample))
                 {
+                    if (ledger)
+                        RecordDecision(voice, false, ref sample);
+                    // A block sound that has just lost its emitter is one the game is stopping or cross-fading out
+                    // (it restarts every block sound when the visor or the void/air state changes). Releasing it
+                    // here put the dying voice back to full volume and a wide-open filter for its last second - an
+                    // 11x jump on the hydrogen engines in Pete's mark. Keep its last values until it stops.
+                    if (IsLosingBlockEmitter(voice))
+                    {
+                        RspDynamicAudioFilters.MarkFilterOwned(voice);
+                        continue;
+                    }
+
                     ClearVoiceControlsIfTracked(voice, settings);
+                    continue;
+                }
+
+                if (string.Equals(_dReason, "action-cue-no-emitter", StringComparison.Ordinal) && IsLosingBlockEmitter(voice))
+                {
+                    // Same situation for an action cue (ship drill): do not re-treat the dying voice as a
+                    // player-local sound.
+                    if (ledger)
+                        RecordDecision(voice, false, ref sample);
+                    RspDynamicAudioFilters.MarkFilterOwned(voice);
                     continue;
                 }
 
@@ -268,7 +387,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                 // source feature) so its dry/wet split rides the SAME air-path muffle envelope as the biquad, and its
                 // wet can be compensated for the occlusion volume drop (distance gain is intentionally excluded).
                 if (string.Equals(sample.Category, "block", StringComparison.OrdinalIgnoreCase))
-                    V2GlobalReverbRuntime.ReportBlockMuffle(voice, sample.Muffle, CalculateMuffleVolumeGain(sample.Muffle, settings.PlayerFilterBlockVolumeMuffleWeight));
+                    V2GlobalReverbRuntime.ReportBlockMuffle(voice, sample.Muffle, sample.MuffleVolumeGain);
                 if (sample.Muffle > FilterBypassMuffle)
                     sample.Applied = ApplyFilterIfChanged(voice, settings.Filter2Type, sample.Frequency, sample.Q, sample.Category);
                 else if (LastVoiceSignatures.ContainsKey(voice))
@@ -281,43 +400,115 @@ namespace RealisticSoundPlus.AudioEngineV2
                 else
                     ClearVoiceFilterIfTracked(voice, settings);
 
+                // While this runtime is writing a filter for the voice it owns that filter: the game's per-frame
+                // effect write (helmet low-pass, realShipFilter) is skipped / kept as a ceiling.
+                if (LastVoiceSignatures.ContainsKey(voice))
+                    RspDynamicAudioFilters.MarkFilterOwned(voice);
+
                 if (ApplyVolumeIfNeeded(voice, ref sample))
                     sample.Applied = true;
 
                 Samples[BuildKey(sample)] = sample;
+                if (ledger)
+                    RecordDecision(voice, true, ref sample);
             }
         }
 
+        // The classification order below is first-match-wins. Every exit records which rule claimed (or rejected)
+        // the voice in the _d* scratch fields so the sound ledger can show the decision; the logic itself is unchanged.
         private static bool TryClassifyAndCalculate(IMySourceVoice voice, string cueName, float score, RealisticSoundPlusSettings settings, out V2PlayerFilterSample sample)
         {
             sample = default(V2PlayerFilterSample);
+            _dCategory = "none";
+            _dReason = null;
+            _dDetail = null;
+            _dHasAux = false;
             if (V2AuxCueClassifier.IsNonWorldCue(cueName) && !V2AuxCueClassifier.IsImmersiveUiCue(cueName))
+            {
+                _dCategory = "ui";
+                _dReason = "ui-cue";
                 return false;
+            }
 
             if (V2AuxCueClassifier.IsEngineCue(cueName))
+            {
+                _dCategory = "engine";
+                _dReason = "engine-cue";
                 return false;
+            }
 
             bool controllableActionCue = V2AuxCueClassifier.IsControllableActionCue(cueName);
             if (settings.PlayerFilterBlockEnabled
                 && controllableActionCue
                 && TryCalculatePhysicalBlockEmitter(voice, cueName, score, settings, out sample))
+            {
+                _dCategory = "block";
+                _dReason = "action-cue+emitter";
+                _dDetail = null;
                 return true;
+            }
 
             if (settings.PlayerFilterLocalEnabled && V2AuxCueClassifier.IsPlayerLocalCue(cueName))
-                return TryCalculatePlayerLocal(cueName, score, settings, out sample);
+            {
+                _dCategory = "local";
+                _dReason = "player-cue";
+                _dDetail = null;
+                if (TryCalculatePlayerLocal(cueName, score, settings, true, out sample))
+                    return true;
+
+                _dDetail = "air-full-nothing-to-muffle";
+                return false;
+            }
 
             if (settings.PlayerFilterBlockEnabled && TryCalculatePhysicalBlockEmitter(voice, cueName, score, settings, out sample))
+            {
+                _dCategory = "block";
+                _dReason = "physical-emitter";
+                _dDetail = null;
                 return true;
+            }
 
             bool blockCueNeedsResolvedSource = V2AuxCueClassifier.IsKnownBlockCueButNeedsPhysicalSource(cueName);
             if (blockCueNeedsResolvedSource)
+            {
+                // _dDetail still holds why the physical-emitter attempt above failed (no emitter / bad position / ...).
+                _dCategory = "block";
+                _dReason = settings.PlayerFilterBlockEnabled ? "block-cue-needs-emitter" : "block-filter-off";
                 return false;
+            }
 
             if (settings.PlayerFilterLocalEnabled && controllableActionCue)
-                return TryCalculatePlayerLocal(cueName, score, settings, out sample);
+            {
+                _dCategory = "local";
+                _dReason = "action-cue-no-emitter";
+                _dDetail = null;
+                if (TryCalculatePlayerLocal(cueName, score, settings, false, out sample))
+                    return true;
+
+                _dDetail = "air-full-nothing-to-muffle";
+                return false;
+            }
 
             if (settings.PlayerFilterEnvironmentEnabled && V2AuxCueClassifier.IsEnvironmentCue(cueName))
+            {
+                _dCategory = "env";
+                _dReason = "env-cue";
+                _dDetail = null;
                 return TryCalculateEnvironment(cueName, score, settings, out sample);
+            }
+
+            // Nothing claimed it. _dDetail keeps the physical-emitter failure (the usual reason a world sound falls
+            // through); when a matching rule exists but its feature toggle is off, say so instead.
+            _dReason = "unclassified";
+            if (V2SoundLedger.Active)
+            {
+                if (!settings.PlayerFilterEnvironmentEnabled && V2AuxCueClassifier.IsEnvironmentCue(cueName))
+                    _dReason = "env-filter-off";
+                else if (!settings.PlayerFilterLocalEnabled && (controllableActionCue || V2AuxCueClassifier.IsPlayerLocalCue(cueName)))
+                    _dReason = "local-filter-off";
+                else if (!settings.PlayerFilterBlockEnabled)
+                    _dReason = "block-filter-off";
+            }
 
             return false;
         }
@@ -325,11 +516,23 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static bool TryCalculatePhysicalBlockEmitter(IMySourceVoice voice, string cueName, float score, RealisticSoundPlusSettings settings, out V2PlayerFilterSample sample)
         {
             sample = default(V2PlayerFilterSample);
-            if (!RspDynamicAudioFilters.TryResolveEmitter(voice, out MyEntity3DSoundEmitter emitter) || !IsReliablePhysicalEmitter(emitter))
+            if (!RspDynamicAudioFilters.TryResolveEmitter(voice, out MyEntity3DSoundEmitter emitter))
+            {
+                _dDetail = "no-emitter";
                 return false;
+            }
+
+            if (!IsReliablePhysicalEmitter(emitter))
+            {
+                _dDetail = "emitter-position-invalid";
+                return false;
+            }
 
             if (!TryCalculateBlock(cueName, score, settings, emitter, out sample))
+            {
+                _dDetail = "occlusion-calc-failed";
                 return false;
+            }
 
             V2BlockSoundSourceResolver.RecordPhysicalEmitterBlock();
             return true;
@@ -354,21 +557,36 @@ namespace RealisticSoundPlus.AudioEngineV2
         {
             sample = default(V2PlayerFilterSample);
             if (!V2PlayerEnvironmentTelemetry.TryGetLatest(out V2PlayerEnvironmentSample env))
+            {
+                _dDetail = "no-env-sample";
                 return false;
+            }
             if (!ShouldFilterEnvironmentVoice(score, env))
+            {
+                _dDetail = "env-not-applicable";
                 return false;
+            }
 
             float localAtmosphere = GetEffectiveAtmosphere(env.LocalAtmosphere, settings);
             float pressureMuffle = 1f - Clamp01(localAtmosphere);
-            float muffle = Combine(env.FinalMuffling, pressureMuffle);
+            float occlusionMuffle = Clamp01(env.FinalMuffling);
+            // 0..1 "how muffled" indicator (gates the filter write); level and tone below come from the two
+            // causes separately - walls through the env sliders, air through V2AirPressure.
+            float muffle = Combine(occlusionMuffle, pressureMuffle);
             bool vanillaSuppressed = score <= 0.001f;
             if (muffle <= FilterBypassMuffle)
             {
                 if (!vanillaSuppressed || settings.PlayerFilterEnvironmentMinGain <= 0f)
+                {
+                    _dDetail = "below-bypass-nothing-to-muffle";
                     return false;
+                }
 
                 if (vanillaSuppressed && settings.PlayerFilterEnvironmentMinGain > 0f)
+                {
                     muffle = 1f;
+                    occlusionMuffle = 1f;
+                }
             }
 
             sample = new V2PlayerFilterSample
@@ -378,11 +596,15 @@ namespace RealisticSoundPlus.AudioEngineV2
                 Score = score,
                 Distance = 0f,
                 Muffle = muffle,
-                Frequency = BlendCutoff(settings.Filter2Frequency, settings.PlayerFilterEnvironmentMuffledFrequency, muffle),
+                OcclusionMuffle = occlusionMuffle,
+                Frequency = V2AirPressure.SeriesCutoff(
+                    BlendCutoff(settings.Filter2Frequency, settings.PlayerFilterEnvironmentMuffledFrequency, occlusionMuffle),
+                    V2AirPressure.ToneCutoff(localAtmosphere, settings.Filter2Frequency, settings),
+                    settings.Filter2Frequency),
                 Q = settings.Filter2Q,
                 LocalAtmosphere = localAtmosphere,
                 OpenFraction = env.OpenFraction,
-                VolumeGain = CalculateEnvironmentGain(env, localAtmosphere, muffle, settings, vanillaSuppressed)
+                VolumeGain = CalculateEnvironmentGain(env, localAtmosphere, occlusionMuffle, settings, vanillaSuppressed)
             };
             return true;
         }
@@ -404,9 +626,54 @@ namespace RealisticSoundPlus.AudioEngineV2
             if (!V2AuxSourceOcclusionTelemetry.TryCalculate("S", cueName, score, emitter, out V2AuxSourceOcclusionSample aux))
                 return false;
 
+            _dAux = aux;
+            _dHasAux = true;
             float localAtmosphere = GetEffectiveAtmosphere(aux.LocalAtmosphere, settings);
             float pressureMuffle = 1f - Clamp01(localAtmosphere);
-            float muffle = Combine(aux.FinalMuffling, pressureMuffle);
+            float occlusionMuffle = Clamp01(aux.FinalMuffling);
+            // 0..1 "how muffled" indicator: gates the filter write and drives the per-voice reverb split. The actual
+            // level and tone of the air path come from the two causes separately - walls through the block sliders
+            // (Block Volume Muffle, Direct Muffled Cutoff), air through V2AirPressure - each applied exactly once.
+            float muffle = Combine(occlusionMuffle, pressureMuffle);
+
+            // Two paths to the ear. AIR: what the occlusion/pressure model above describes. STRUCTURE: the same
+            // machine heard through the hull the listener is touching (seat, feet) or through the air of a
+            // pressurised room on that hull - the block-sound counterpart of the engine hull path, with its own
+            // level, cutoff and range because block samples have far less sub-bass than thrusters. One low-pass per
+            // voice cannot play both, so: level = the louder path; cutoff = the air path's while it is at least as
+            // loud as the hull path, sliding to the hull cutoff as the air path falls below it (vacuum, thick walls).
+            float muffleVolumeGain = CalculateMuffleVolumeGain(occlusionMuffle, settings.PlayerFilterBlockVolumeMuffleWeight)
+                * V2AirPressure.Level(localAtmosphere, settings);
+            float airGain = aux.EstimatedGain * muffleVolumeGain;
+            float airFrequency = V2AirPressure.SeriesCutoff(
+                BlendCutoff(settings.Filter2Frequency, settings.PlayerFilterBlockMuffledFrequency, occlusionMuffle),
+                V2AirPressure.ToneCutoff(localAtmosphere, settings.Filter2Frequency, settings),
+                settings.Filter2Frequency);
+            // Structure-borne legs (see ResolveBlockHullLegs). The air leg follows the pressure of the air around
+            // the listener - the enclosed-cockpit cabin counts as that air - so a machine behind a wall fades and
+            // dulls as the room empties, down to the contact leg alone in vacuum.
+            float hullAirPressure = Math.Max(localAtmosphere, ResolveCockpitCabinAir(settings));
+            ResolveBlockHullLegs(emitter, aux.Distance, hullAirPressure, settings, out float hullAirGain, out float contactGain, out float hullCoupling);
+            float hullGain = Math.Max(hullAirGain, contactGain);
+            float finalGain = airGain;
+            float finalFrequency = airFrequency;
+            CombinePath(ref finalGain, ref finalFrequency, hullAirGain,
+                Clamp(settings.PlayerFilterBlockHullFrequency, RspDynamicAudioFilters.MinFilterFrequency, RspDynamicAudioFilters.MaxFilterFrequency));
+            CombinePath(ref finalGain, ref finalFrequency, contactGain,
+                Clamp(settings.PlayerFilterBlockContactFrequency, RspDynamicAudioFilters.MinFilterFrequency, RspDynamicAudioFilters.MaxFilterFrequency));
+            // The cutoff write is gated on Muffle; make sure a hull-dominated voice still gets its filter.
+            if (hullGain > airGain && muffle <= FilterBypassMuffle)
+                muffle = FilterBypassMuffle + 0.01f;
+
+            // Helmet closed: one more low-pass in the chain, on whatever reaches the ear.
+            if (_helmetBlend > 0.001f && settings.PlayerFilterHelmetCutoff < settings.Filter2Frequency)
+            {
+                float withHelmet = V2AirPressure.SeriesCutoff(finalFrequency, settings.PlayerFilterHelmetCutoff, settings.Filter2Frequency);
+                finalFrequency = BlendCutoff(finalFrequency, withHelmet, _helmetBlend);
+                if (muffle <= FilterBypassMuffle)
+                    muffle = FilterBypassMuffle + 0.01f;
+            }
+
             sample = new V2PlayerFilterSample
             {
                 Category = "block",
@@ -417,7 +684,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                 SourceEntityId = emitter.Entity?.EntityId ?? 0L,
                 Distance = aux.Distance,
                 Muffle = muffle,
-                Frequency = BlendCutoff(settings.Filter2Frequency, settings.PlayerFilterBlockMuffledFrequency, muffle),
+                Frequency = finalFrequency,
                 Q = settings.Filter2Q,
                 LocalAtmosphere = localAtmosphere,
                 OpenFraction = aux.OpenFraction,
@@ -425,12 +692,174 @@ namespace RealisticSoundPlus.AudioEngineV2
                 EffectiveRange = aux.EffectiveRange,
                 RangeScale = aux.RangeScale,
                 CustomRangeApplied = aux.CustomRangeApplied,
-                VolumeGain = aux.EstimatedGain * CalculateMuffleVolumeGain(muffle, settings.PlayerFilterBlockVolumeMuffleWeight)
+                VolumeGain = finalGain,
+                OcclusionMuffle = occlusionMuffle,
+                MuffleVolumeGain = muffleVolumeGain,
+                AirGain = airGain,
+                HullGain = hullGain,
+                HullAirGain = hullAirGain,
+                ContactGain = contactGain,
+                HullCoupling = hullCoupling
             };
             return true;
         }
 
-        private static bool TryCalculatePlayerLocal(string cueName, float score, RealisticSoundPlusSettings settings, out V2PlayerFilterSample sample)
+        // One more path to the ear, folded into the running (level, cutoff) pair. One low-pass per voice cannot play
+        // two paths, so: level = the louder; cutoff = the brighter path's while it is at least as loud as the darker
+        // one, sliding to the darker path's cutoff as the brighter one falls below it (PathShare, in decibels).
+        private static void CombinePath(ref float gain, ref float frequency, float otherGain, float otherFrequency)
+        {
+            if (otherGain <= 0.0005f)
+                return;
+
+            if (gain <= 0.0005f)
+            {
+                gain = otherGain;
+                frequency = otherFrequency;
+                return;
+            }
+
+            frequency = frequency >= otherFrequency
+                ? BlendCutoff(otherFrequency, frequency, PathShare(gain, otherGain))
+                : BlendCutoff(frequency, otherFrequency, PathShare(otherGain, gain));
+            gain = Math.Max(gain, otherGain);
+        }
+
+        // The two structure-borne legs of a block sound on a hull the listener is coupled to
+        // (V2EngineFilterModel.ResolveHullLegs), both fading to zero at Block Hull Range:
+        //   hullAir - hull -> the air around the listener -> ear: Block Hull Path x that air's level
+        //             (V2AirPressure). Heard at Block Hull Cutoff. Gone in vacuum.
+        //   contact - hull -> body through the seat or feet: Block Contact Path. Heard at Block Contact Cutoff.
+        //             Independent of air: this is what is left in vacuum.
+        // Before the split there was one leg at Block Hull Path regardless of air, so a machine behind a wall
+        // sounded identical in a pressurised room and in vacuum (Pete's mark of 2026-12-01: 24 of 30 block sounds
+        // unchanged, total block output -0.5 dB).
+        private static void ResolveBlockHullLegs(MyEntity3DSoundEmitter emitter, float distance, float airPressure, RealisticSoundPlusSettings settings, out float hullAirGain, out float contactGain, out float coupling)
+        {
+            hullAirGain = 0f;
+            contactGain = 0f;
+            coupling = 0f;
+            float hullWeight = settings.PlayerFilterBlockHullWeight;
+            float contactWeight = settings.PlayerFilterBlockContactWeight;
+            if ((hullWeight <= 0f && contactWeight <= 0f) || emitter == null)
+                return;
+
+            long gridId = 0L;
+            try
+            {
+                if (emitter.Entity is MyCubeBlock block)
+                    gridId = block.CubeGrid != null ? block.CubeGrid.EntityId : 0L;
+                else if (emitter.Entity is MyCubeGrid grid)
+                    gridId = grid.EntityId;
+            }
+            catch
+            {
+                return;
+            }
+
+            if (gridId == 0L)
+                return;
+
+            V2EngineFilterModel.ResolveHullLegs(AudioEngineV2Runtime.Listener, gridId, out float contact, out float room);
+            coupling = Math.Max(contact, room);
+            if (coupling <= 0.001f)
+                return;
+
+            float range = Math.Max(1f, settings.PlayerFilterBlockHullRange);
+            float reach = (float)Math.Pow(Clamp01(1f - Math.Max(0f, distance) / range), 1.5);
+            hullAirGain = Math.Max(0f, hullWeight) * room * V2AirPressure.Level(airPressure, settings) * reach;
+            contactGain = Math.Max(0f, contactWeight) * contact * reach;
+        }
+
+        // Per-voice smoothing time. While the listener's pressure or the helmet blend is itself gliding, that glide
+        // is the smoothing: follow it closely rather than stacking the full aux smoothing on top.
+        private const float FollowSmoothingMs = 120f;
+        private static DateTime _helmetMovedUtc = DateTime.MinValue;
+
+        private static float ResolveVoiceSmoothingMs()
+        {
+            float smoothingMs = SettingsManager.Current?.PlayerFilterSmoothingMs ?? 1000f;
+            if (V2PlayerEnvironmentTelemetry.ListenerAirMoving || DateTime.UtcNow - _helmetMovedUtc < TimeSpan.FromMilliseconds(400))
+                smoothingMs = Math.Min(smoothingMs, FollowSmoothingMs);
+            return smoothingMs;
+        }
+
+        // Enclosed-cockpit rule for the player's own sounds (menu / HUD clicks, suit sounds). The interior-air model
+        // only knows airtight ROOMS on the gas grid; a one-seat cockpit has no room, so seated in one in space the
+        // "air around the player" read 0 and those sounds were muffled to nothing. The game itself treats an enclosed
+        // cockpit (block definition IsPressurized) as its own acoustic space regardless of its oxygen level
+        // (MyEntity3DSoundEmitter: LowPassCockpit / LowPassCockpitNoOxy), so: seated in an enclosed cockpit with the
+        // camera inside = the player's own sounds are heard in cabin air (x the Cockpit Cabin Air setting). The
+        // outside seat camera does not count - there the listener really is out in the vacuum. Slew-limited so a
+        // 1st/3rd person switch does not step a sound that is already playing.
+        private static float _cockpitCabin;
+        private static bool _cockpitEnclosed;
+        private static DateTime _cockpitCabinUtc = DateTime.MinValue;
+        private static DateTime _cockpitProbeUtc = DateTime.MinValue;
+        private const float CockpitCabinSlewPerSecond = 4f;
+        // Cabin dimensions of the cockpit last sat in (kept while the blend fades out).
+        private static float _cockpitCabinRadius = 0.9f, _cockpitCabinNear = 0.5f, _cockpitCabinFar = 1.0f;
+        // The usable cabin is smaller than the block's outer box (hull, canopy frame, consoles).
+        private const float CockpitInteriorScale = 0.7f;
+
+        // Reverb geometry for the enclosed-cockpit rule: returns the slewed 0..1 blend (0 = not in an enclosed
+        // cockpit with the camera inside) and the cabin size derived from the cockpit block's own dimensions -
+        // radius of a sphere of the cabin's volume, and the nearest / farthest wall distances from its centre.
+        internal static float TryGetCockpitCabin(RealisticSoundPlusSettings settings, out float radius, out float near, out float far)
+        {
+            ResolveCockpitCabinAir(settings);
+            radius = _cockpitCabinRadius;
+            near = _cockpitCabinNear;
+            far = _cockpitCabinFar;
+            return _cockpitCabin;
+        }
+
+        internal static float ResolveCockpitCabinAir(RealisticSoundPlusSettings settings)
+        {
+            float scale = settings != null ? Clamp01(settings.PlayerFilterCockpitCabinAir) : 0f;
+            DateTime now = DateTime.UtcNow;
+            if (now - _cockpitProbeUtc > TimeSpan.FromMilliseconds(100))
+            {
+                _cockpitProbeUtc = now;
+                bool enclosed = false;
+                try
+                {
+                    V2AudioListenerState listener = AudioEngineV2Runtime.Listener;
+                    if (listener.SeatedInShip && listener.InsideShip
+                        && MySession.Static?.LocalCharacter?.Parent is MyCockpit cockpit)
+                    {
+                        enclosed = cockpit.BlockDefinition != null && cockpit.BlockDefinition.IsPressurized;
+                        if (enclosed && cockpit.CubeGrid != null)
+                        {
+                            Vector3I cells = cockpit.BlockDefinition.Size;
+                            float cell = cockpit.CubeGrid.GridSize * CockpitInteriorScale;
+                            float x = Math.Max(1, cells.X) * cell, y = Math.Max(1, cells.Y) * cell, z = Math.Max(1, cells.Z) * cell;
+                            _cockpitCabinRadius = Clamp((float)Math.Pow(3.0 * x * y * z / (4.0 * Math.PI), 1.0 / 3.0), 0.6f, 4f);
+                            _cockpitCabinNear = Clamp(Math.Min(x, Math.Min(y, z)) * 0.5f, 0.35f, 3f);
+                            _cockpitCabinFar = Clamp(Math.Max(x, Math.Max(y, z)) * 0.5f, _cockpitCabinNear, 6f);
+                        }
+                    }
+                }
+                catch
+                {
+                    enclosed = false;
+                }
+
+                _cockpitEnclosed = enclosed;
+            }
+
+            float seconds = (float)Math.Max(0.0, Math.Min(0.5, (now - _cockpitCabinUtc).TotalSeconds));
+            _cockpitCabinUtc = now;
+            float step = CockpitCabinSlewPerSecond * seconds;
+            float target = _cockpitEnclosed ? 1f : 0f;
+            _cockpitCabin = target > _cockpitCabin ? Math.Min(target, _cockpitCabin + step) : Math.Max(target, _cockpitCabin - step);
+            return _cockpitCabin * scale;
+        }
+
+        // playerOwnSound: true for the player's own sounds (menu/HUD, suit, movement) - those get the enclosed-cockpit
+        // rule. False for an action cue whose emitter could not be resolved (e.g. a ship drill for a frame or two):
+        // it is not known to be inside the cockpit, so it must not be un-muffled by it.
+        private static bool TryCalculatePlayerLocal(string cueName, float score, RealisticSoundPlusSettings settings, bool playerOwnSound, out V2PlayerFilterSample sample)
         {
             sample = default(V2PlayerFilterSample);
             float localAtmosphere = 1f;
@@ -438,6 +867,8 @@ namespace RealisticSoundPlus.AudioEngineV2
                 localAtmosphere = env.LocalAtmosphere;
 
             localAtmosphere = GetEffectiveAtmosphere(localAtmosphere, settings);
+            if (playerOwnSound)
+                localAtmosphere = Math.Max(localAtmosphere, ResolveCockpitCabinAir(settings));
             float muffle = Clamp01(1f - localAtmosphere);
             if (muffle <= FilterBypassMuffle)
                 return false;
@@ -449,11 +880,12 @@ namespace RealisticSoundPlus.AudioEngineV2
                 Score = score,
                 Distance = 0f,
                 Muffle = muffle,
-                Frequency = BlendCutoff(settings.Filter2Frequency, settings.PlayerFilterMuffledFrequency, muffle),
+                // The player's own sounds have no wall in the way: level and tone are the shared pressure curve.
+                Frequency = V2AirPressure.ToneCutoff(localAtmosphere, settings.Filter2Frequency, settings),
                 Q = settings.Filter2Q,
                 LocalAtmosphere = localAtmosphere,
                 OpenFraction = 1f,
-                VolumeGain = CalculateMuffleVolumeGain(muffle, settings.PlayerFilterLocalVolumeMuffleWeight)
+                VolumeGain = V2AirPressure.Level(localAtmosphere, settings)
             };
             return true;
         }
@@ -475,6 +907,17 @@ namespace RealisticSoundPlus.AudioEngineV2
             bool environment = string.Equals(sample.Category, "env", StringComparison.OrdinalIgnoreCase);
             float gainLimit = string.Equals(sample.Category, "block", StringComparison.OrdinalIgnoreCase) ? 6f : 1f;
             float gain = Clamp(sample.VolumeGain <= 0f ? 0f : sample.VolumeGain, 0f, gainLimit);
+            // A voice that has just been bound to its sound starts AT its target level. Smoothing it down from the
+            // game's starting multiplier (1) let every restarted block sound play at full volume and take 4-5 s to
+            // sink back to its muffled level.
+            bool newlyBound = ConsumeVoiceBound(voice);
+            if (newlyBound)
+            {
+                BaseVoiceMultipliers.Remove(voice);
+                VolumeSmoothingStates.Remove(voice);
+                LastVoiceVolumeSignatures.Remove(voice);
+            }
+
             if (!BaseVoiceMultipliers.TryGetValue(voice, out float baseMultiplier))
             {
                 baseMultiplier = voice.VolumeMultiplier;
@@ -500,7 +943,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             sample.VoiceVolume = observedVolume;
             sample.RequestedOutput = observedVolume * target;
             sample.EffectiveOutput = observedVolume * voice.VolumeMultiplier;
-            float smoothedTarget = SmoothVolumeMultiplier(voice, target, sample.Category);
+            float smoothedTarget = SmoothVolumeMultiplier(voice, target, sample.Category, newlyBound);
             // Field comparison instead of a per-call string.Format signature (same 1/1000 quantization). Same dedup,
             // no allocation; the explicit VolumeMultiplier delta check below still guards the actual skip.
             string normalizedCategory = sample.Category ?? "?";
@@ -895,7 +1338,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             }
 
             double elapsedSeconds = Math.Max(0.0, (now - state.UpdatedUtc).TotalSeconds);
-            float smoothingMs = SettingsManager.Current?.PlayerFilterSmoothingMs ?? 1000f;
+            float smoothingMs = ResolveVoiceSmoothingMs();
             float alpha = smoothingMs <= 0.001f
                 ? 1f
                 : (float)Math.Max(0.0, Math.Min(1.0, elapsedSeconds / (smoothingMs / 1000.0)));
@@ -962,11 +1405,142 @@ namespace RealisticSoundPlus.AudioEngineV2
             Samples.Clear();
         }
 
-        private static float SmoothVolumeMultiplier(IMySourceVoice voice, float target, string category)
+        // Which block emitters does the mod govern outright (one recording, no game filter effect)? A block's own
+        // world sound: not a thruster / engine layer, not UI, not the player's own sounds. Decided per sound pair
+        // and cached - this is asked for every looping emitter on every update.
+        private sealed class GovernedPair
+        {
+            public bool Governed;
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MySoundPair, GovernedPair> GovernedPairs = new System.Runtime.CompilerServices.ConditionalWeakTable<MySoundPair, GovernedPair>();
+
+        internal static bool GovernsBlockEmitter(MyEntity3DSoundEmitter emitter, MySoundPair pair)
+        {
+            RealisticSoundPlusSettings settings = SettingsManager.Current;
+            if (settings == null || !settings.PlayerFilterEnabled || !settings.PlayerFilterBlockEnabled || !settings.PlayerFilterBlockUnifiedCue)
+                return false;
+
+            if (emitter == null || pair == null || !(emitter.Entity is MyCubeBlock) || AudioEngineV2Runtime.IsV2Emitter(emitter))
+                return false;
+
+            return GovernedPairs.GetValue(pair, ClassifyPair).Governed;
+        }
+
+        private static GovernedPair ClassifyPair(MySoundPair pair)
+        {
+            bool governed = false;
+            try
+            {
+                string cue = pair.Arcade.IsNull ? null : pair.Arcade.ToString();
+                governed = !string.IsNullOrWhiteSpace(cue)
+                    && cue != "NullOrEmpty"
+                    && !V2AuxCueClassifier.IsEngineCue(cue)
+                    && !EngineAudioClassifier.IsKnownEngineCue(cue)
+                    && !V2AuxCueClassifier.IsNonWorldCue(cue)
+                    && (!V2AuxCueClassifier.IsPlayerLocalCue(cue) || V2AuxCueClassifier.IsControllableActionCue(cue));
+            }
+            catch
+            {
+                governed = false;
+            }
+
+            return new GovernedPair { Governed = governed };
+        }
+
+        // Helmet: 0 = open, 1 = closed, slewed so opening / closing the visor is a quick glide. The game's own
+        // LowPassHelmet effect (1800 Hz) is no longer applied to governed block sounds; this replaces it.
+        private static float _helmetBlend;
+        private static DateTime _helmetBlendUtc = DateTime.MinValue;
+
+        private static void UpdateHelmetBlend(DateTime now)
+        {
+            bool closed = false;
+            try
+            {
+                var oxygen = MySession.Static?.LocalCharacter?.OxygenComponent;
+                closed = oxygen != null && oxygen.HelmetEnabled;
+            }
+            catch
+            {
+            }
+
+            float seconds = (float)Math.Max(0.0, Math.Min(0.5, (now - _helmetBlendUtc).TotalSeconds));
+            _helmetBlendUtc = now;
+            float step = 5f * seconds;
+            float target = closed ? 1f : 0f;
+            float helmetBefore = _helmetBlend;
+            _helmetBlend = target > _helmetBlend ? Math.Min(target, _helmetBlend + step) : Math.Max(target, _helmetBlend - step);
+            if (Math.Abs(_helmetBlend - helmetBefore) > 0.0005f)
+                _helmetMovedUtc = now;
+        }
+
+        // Bind marks: set by the emitter-bind hook (possibly on the game's sound thread), consumed by the next pass.
+        private sealed class VoiceBindMark
+        {
+            public long BoundTicks;
+            public long ConsumedTicks;
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IMySourceVoice, VoiceBindMark> VoiceBindMarks = new System.Runtime.CompilerServices.ConditionalWeakTable<IMySourceVoice, VoiceBindMark>();
+
+        internal static void MarkVoiceBound(IMySourceVoice voice)
+        {
+            if (voice != null)
+                VoiceBindMarks.GetOrCreateValue(voice).BoundTicks = DateTime.UtcNow.Ticks;
+        }
+
+        private static bool ConsumeVoiceBound(IMySourceVoice voice)
+        {
+            if (!VoiceBindMarks.TryGetValue(voice, out VoiceBindMark mark) || mark.BoundTicks <= mark.ConsumedTicks)
+                return false;
+
+            long bound = mark.BoundTicks;
+            mark.ConsumedTicks = bound;
+            // Only a voice that really has just started: one first controlled long after its bind fades normally.
+            return DateTime.UtcNow.Ticks - bound <= TimeSpan.FromMilliseconds(250).Ticks;
+        }
+
+        private static bool HasPendingBind(IMySourceVoice voice)
+        {
+            return VoiceBindMarks.TryGetValue(voice, out VoiceBindMark mark) && mark.BoundTicks > mark.ConsumedTicks;
+        }
+
+        // True for a voice this runtime was controlling as a block sound whose emitter can no longer be resolved.
+        private static bool IsLosingBlockEmitter(IMySourceVoice voice)
+        {
+            return voice != null
+                && !HasPendingBind(voice)
+                && string.Equals(_dDetail ?? "no-emitter", "no-emitter", StringComparison.Ordinal)
+                && !RspDynamicAudioFilters.TryResolveEmitter(voice, out _)
+                && LastVoiceVolumeSignatures.TryGetValue(voice, out VoiceVolumeSig sig)
+                && string.Equals(sig.Category, "block", StringComparison.Ordinal);
+        }
+
+        // How far the brighter path opens the cutoff: its level relative to the darker-but-louder path, on a decibel
+        // scale. Equal or louder = fully open; 40 dB quieter = not at all. (A linear ratio shut the air path's highs
+        // out almost completely while it was only a few dB under the hull path.)
+        private static float PathShare(float level, float reference)
+        {
+            if (level <= 0.00001f)
+                return 0f;
+            if (level >= reference)
+                return 1f;
+
+            double db = 20.0 * Math.Log10(level / Math.Max(0.00001f, reference));
+            return Clamp01((float)(1.0 + db / 40.0));
+        }
+
+        private static float SmoothVolumeMultiplier(IMySourceVoice voice, float target, string category, bool snap = false)
         {
             DateTime now = DateTime.UtcNow;
             target = Clamp(target, 0f, 6f);
             string normalizedCategory = category ?? "?";
+            if (snap)
+            {
+                VolumeSmoothingStates[voice] = new AuxVolumeSmoothingState { Category = normalizedCategory, Multiplier = target, UpdatedUtc = now };
+                return target;
+            }
 
             if (!VolumeSmoothingStates.TryGetValue(voice, out AuxVolumeSmoothingState state)
                 || !string.Equals(state.Category, normalizedCategory, StringComparison.OrdinalIgnoreCase)
@@ -982,7 +1556,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             }
 
             double elapsedSeconds = Math.Max(0.0, (now - state.UpdatedUtc).TotalSeconds);
-            float smoothingMs = SettingsManager.Current?.PlayerFilterSmoothingMs ?? 1000f;
+            float smoothingMs = ResolveVoiceSmoothingMs();
             float alpha = smoothingMs <= 0.001f
                 ? 1f
                 : (float)Math.Max(0.0, Math.Min(1.0, elapsedSeconds / (smoothingMs / 1000.0)));
@@ -1129,7 +1703,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             }
         }
 
-        private static float GetEffectiveAtmosphere(float realAtmosphere, RealisticSoundPlusSettings settings)
+        internal static float GetEffectiveAtmosphere(float realAtmosphere, RealisticSoundPlusSettings settings)
         {
             // Manual override is used verbatim (it's a direct test value). The real atmosphere already arrives blended
             // (physical density + synthetic altitude ramp) from GetAtmosphericPressure, so the gradual entry/exit
@@ -1142,7 +1716,8 @@ namespace RealisticSoundPlus.AudioEngineV2
 
         private static float CalculateEnvironmentGain(V2PlayerEnvironmentSample env, float localAtmosphere, float muffle, RealisticSoundPlusSettings settings, bool vanillaSuppressed)
         {
-            float pressure = Clamp01(localAtmosphere);
+            // muffle = wall / structure muffle only; air pressure enters once, through the shared level curve.
+            float pressure = V2AirPressure.Level(localAtmosphere, settings);
             float naturalAudibility = Clamp01(pressure * CalculateMuffleVolumeGain(muffle, settings?.PlayerFilterEnvironmentVolumeMuffleWeight ?? 1f));
             float floor = Clamp01((settings?.PlayerFilterEnvironmentMinGain ?? 0f) * pressure);
             return Math.Max(naturalAudibility, floor);

@@ -19,7 +19,9 @@ namespace RealisticSoundPlus.AudioEngineV2
         // targets it sets are smoothed by the processors, so 20Hz vs per-frame is inaudible, and attach/cleanup land
         // within 50ms.
         private static readonly TimeSpan BlockReverbScanInterval = TimeSpan.FromMilliseconds(50);
-        private const int MinimumKnownThrustersBeforeGridCensus = 6;
+        // How often the listener's own grid is re-scanned for thrusters once some are tracked (picks up thrusters
+        // built since). A grid with none found yet is retried at EmptySourceDiscoveryInterval.
+        private static readonly TimeSpan ListenerGridRescanInterval = TimeSpan.FromSeconds(5);
         private static readonly Dictionary<long, V2GridAudioState> GridStates = new Dictionary<long, V2GridAudioState>();
         private static readonly Dictionary<long, MyThrust> KnownThrusters = new Dictionary<long, MyThrust>();
         private static readonly HashSet<MyEntity3DSoundEmitter> V2Emitters = new HashSet<MyEntity3DSoundEmitter>();
@@ -73,6 +75,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             _reportThrusterCount++;
         }
         private static long _lastEmptySourceDiscoveryGridId;
+        private static int _lastEmptySourceDiscoveryFound = -1;
         private static int _emitterBindingGeneration;
         private static string _lastEmitterBindingSignature;
         private static string _lastLoggedListenerMode;
@@ -117,6 +120,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             _lastThrusterReportFailureLogUtc = DateTime.MinValue;
             _lastGridAudioFailureLogUtc = DateTime.MinValue;
             _lastEmptySourceDiscoveryGridId = 0L;
+            _lastEmptySourceDiscoveryFound = -1;
             _emitterBindingGeneration = 0;
             _lastEmitterBindingSignature = null;
             _lastLoggedListenerMode = null;
@@ -270,8 +274,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             // BOUND the tracked set to what's actually audible. This Harmony postfix fires for EVERY thruster in the
             // world every sim frame; a 105-grid / 7000+ thruster asteroid base is thousands of calls per frame. The old
             // code RememberThruster'd every one of them BEFORE the grid check, so KnownThrusters ballooned, the census
-            // re-scanned all 7140 each interval, and MinimumKnownThrustersBeforeGridCensus then wrongly saw itself as
-            // "full" - frame time snowballed into the load hang the logs show (thr climbing 286->3436->7140, rej into
+            // re-scanned all 7140 each interval - frame time snowballed into the load hang the logs show (thr climbing 286->3436->7140, rej into
             // the thousands). Only the listener's grid is audible - plus remote grids when that feature is enabled - so
             // everything else early-outs here for the cost of one grid-id compare. Audible output is identical
             // (ProcessThruster already rejected these); we simply stop TRACKING and re-scanning them.
@@ -833,19 +836,27 @@ namespace RealisticSoundPlus.AudioEngineV2
             if (!_hasListener || _listener.VanillaFallback || _listener.GridEntityId == 0L)
                 return;
 
-            if (KnownThrusters.Count >= MinimumKnownThrustersBeforeGridCensus)
-                return;
-
+            // This scan is THE way thrusters get discovered, and it is per grid. The per-frame reporter patch
+            // (MyThrust.UpdateAfterSimulation) only runs while a thruster's exhaust is hitting terrain or another grid
+            // - the only thing that gives a thruster a per-frame update in game 1.211 - so in open flight it never
+            // fires. The scan used to be skipped whenever 6+ thrusters were known in TOTAL, so after the first ship
+            // was boarded no later ship was ever scanned: no grid state, no V2 emitters, silent engines (Pete,
+            // 2026-11-30: large ship's 83 thrusters known, small ship flown second had none).
             DateTime now = DateTime.UtcNow;
-            if (_lastEmptySourceDiscoveryGridId == _listener.GridEntityId && now - _lastEmptySourceDiscoveryUtc < EmptySourceDiscoveryInterval)
+            bool sameGrid = _lastEmptySourceDiscoveryGridId == _listener.GridEntityId;
+            TimeSpan interval = sameGrid && _lastEmptySourceDiscoveryFound > 0 ? ListenerGridRescanInterval : EmptySourceDiscoveryInterval;
+            if (sameGrid && now - _lastEmptySourceDiscoveryUtc < interval)
                 return;
 
+            int previousFound = sameGrid ? _lastEmptySourceDiscoveryFound : -1;
             _lastEmptySourceDiscoveryUtc = now;
             _lastEmptySourceDiscoveryGridId = _listener.GridEntityId;
 
             if (!TryGetGridById(_listener.GridEntityId, out MyCubeGrid grid))
             {
-                V2DebugLog.WriteEvent("source-census", "reason=" + reason + " grid=" + _listener.GridEntityId + " result=grid-missing");
+                _lastEmptySourceDiscoveryFound = 0;
+                if (previousFound != 0)
+                    V2DebugLog.WriteEvent("source-census", "reason=" + reason + " grid=" + _listener.GridEntityId + " result=grid-missing");
                 return;
             }
 
@@ -868,6 +879,10 @@ namespace RealisticSoundPlus.AudioEngineV2
             }
 
             bool audioUpdated = UpdateGridStateAudioFor(grid, reason);
+            _lastEmptySourceDiscoveryFound = found;
+            if (found == previousFound)
+                return;
+
             V2DebugLog.WriteEvent("source-census", string.Format(
                 System.Globalization.CultureInfo.InvariantCulture,
                 "reason={0} grid={1} found={2} accepted={3} failed={4} known={5} states={6} audio={7}",
@@ -899,7 +914,13 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             try
             {
-                V2GridAudioState state = GetOrCreateGridState(grid);
+                // Update only a state that thruster reports have already created. Creating one here for a grid with
+                // NO reporting thrusters (e.g. seated on a station) made an empty state that CleanupEmptyGridStates
+                // removed the same frame, so it was re-created on every census pass: ~14 "grid created" events/sec
+                // that filled the debug log and churned allocations. An empty state has nothing to update anyway.
+                if (!GridStates.TryGetValue(grid.EntityId, out V2GridAudioState state))
+                    return true;
+
                 state.Update(grid, _listener);
                 return true;
             }
@@ -964,9 +985,16 @@ namespace RealisticSoundPlus.AudioEngineV2
                 ex.Message));
         }
 
+        // Are V2 engine sources ready FOR THE LISTENER'S OWN GRID? (Was "any thruster known anywhere", which muted the
+        // game's thruster sounds on a ship that had no V2 replacement because another ship's thrusters were tracked.)
         private static bool HasReplacementSourcesReady()
         {
-            return KnownThrusters.Count > 0 || V2Emitters.Count > 0;
+            long gridId = _listener.GridEntityId;
+            if (gridId == 0L)
+                return false;
+
+            return GridStates.ContainsKey(gridId)
+                || (_lastEmptySourceDiscoveryGridId == gridId && _lastEmptySourceDiscoveryFound > 0);
         }
 
         private static void TrackEmitterBindingSignature()
