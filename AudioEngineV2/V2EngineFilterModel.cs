@@ -36,8 +36,10 @@ namespace RealisticSoundPlus.AudioEngineV2
             // altitude ramp, so the gradual entry/exit easing is baked in here - no separate shaping needed.
             float airPressure = Clamp01(Math.Min(listenerAtmosphere, sourceAtmosphere));
             float airTransmission = ResolveEnvironmentAirTransmission(settings, sourceAtmosphere, airPressure, out float airEnvironmentOcclusion, out bool airEnvironmentOcclusionActive);
-            // Additional engine-air muffle driven directly by the player-position env probe (FinalMuffling) x menu scalar.
-            float engineEnvMuffle = ResolveEngineEnvMuffle(settings, airPressure, out bool engineEnvMuffleActive);
+            // Additional engine-air muffle from what lies between the listener and this ship: the engine environment path
+            // of the emitter's direction group (V2AuxSourceOcclusionTelemetry), x menu scalar.
+            float environmentPathMuffle = ResolveEmitterEnvironmentPathMuffle(emitter);
+            float engineEnvMuffle = ResolveEngineEnvMuffle(settings, airPressure, environmentPathMuffle, out bool engineEnvMuffleActive);
             airEnvironmentOcclusion = engineEnvMuffle;
             airEnvironmentOcclusionActive = engineEnvMuffleActive;
 
@@ -70,9 +72,10 @@ namespace RealisticSoundPlus.AudioEngineV2
             float airDistanceGain = SixDirectionSourceModel.EvaluateDistanceGain(distance, settings.EngineFilterAirRange, settings.EngineFilterAirDistanceCurve);
             float hullDistanceGain = SixDirectionSourceModel.EvaluateDistanceGain(distance, settings.EngineFilterHullRange, settings.EngineFilterHullDistanceCurve);
             float distanceGain = BlendPathDistanceGain(airDistanceGain, airWeight, hullDistanceGain, hullWeight, contact, fallback && !fallbackAirRecovered);
-            // Env VOLUME muffle: reduce engine volume by the env occlusion at the player's position, scaled by its own
-            // slider - the volume companion to the cutoff darkening (ApplyEngineEnvMuffle above), on the SAME metric.
-            distanceGain *= 1f - ResolveEngineEnvVolumeMuffle(settings, airPressure);
+            // Env VOLUME muffle: the volume companion to the cutoff darkening (ApplyEngineEnvMuffle above), on the SAME
+            // environment path, scaled by its own slider. Telemetry only here: the voice's volume comes from
+            // CalculateDistanceGain.
+            distanceGain *= 1f - ResolveEngineEnvVolumeMuffle(settings, airPressure, environmentPathMuffle);
 
             sample = new V2EngineFilterSample
             {
@@ -162,7 +165,8 @@ namespace RealisticSoundPlus.AudioEngineV2
             return true;
         }
 
-        public static float CalculateDistanceGain(V2AudioListenerState listener, Vector3D sourcePosition, RealisticSoundPlusSettings settings, long sourceGridId = 0L, long sourceEntityId = 0L)
+        // environmentMuffle: the caller's engine environment path (V2AuxSourceOcclusionTelemetry), 0..1.
+        public static float CalculateDistanceGain(V2AudioListenerState listener, Vector3D sourcePosition, RealisticSoundPlusSettings settings, long sourceGridId = 0L, long sourceEntityId = 0L, float environmentMuffle = 0f)
         {
             if (settings == null)
                 return 1f;
@@ -194,7 +198,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             // into the idle/active/state layer volumes. The companion line in TryCalculate only fed the filter sample's
             // telemetry DistanceGain, never the voice, which is why the slider was inaudible. Same metric/gating as the
             // cutoff darkening (ResolveEngineEnvMuffle), driven by its own slider.
-            distanceGain *= 1f - ResolveEngineEnvVolumeMuffle(settings, airPressure);
+            distanceGain *= 1f - ResolveEngineEnvVolumeMuffle(settings, airPressure, environmentMuffle);
             return distanceGain;
         }
 
@@ -524,37 +528,43 @@ namespace RealisticSoundPlus.AudioEngineV2
             return 1f;
         }
 
-        // NEW engine env muffle: additional muffling of the engine AIR sound, driven DIRECTLY by the environment
-        // probe's FinalMuffling at the player's CURRENT position, scaled by the menu slider. 0 = no added muffle;
-        // higher MULTIPLIES the env muffle into the engine cutoff. Atmosphere-gated (the air leg needs air to carry).
-        private static float ResolveEngineEnvMuffle(RealisticSoundPlusSettings settings, float airPressure, out bool active)
+        // Engine env muffle: additional muffling of the engine AIR sound from what lies between the listener and the
+        // engines' ship (environmentPathMuffle: the engine environment path, V2AuxSourceOcclusionTelemetry - the block
+        // path check over the stretch outside that ship), scaled by the menu slider. 0 = no added muffle; higher
+        // MULTIPLIES the path muffle into the engine cutoff. Atmosphere-gated (the air leg needs air to carry).
+        // It used to read the sky probe's FinalMuffling at the camera, which muffled your own engines more the deeper
+        // you flew into a cave with them in plain sight.
+        private static float ResolveEngineEnvMuffle(RealisticSoundPlusSettings settings, float airPressure, float environmentPathMuffle, out bool active)
         {
             active = false;
             float scalar = settings?.EngineFilterAirEnvironmentOcclusionContribution ?? 0f;
             if (scalar <= 0f || airPressure <= 0f)
                 return 0f;
 
-            if (!V2PlayerEnvironmentTelemetry.TryGetLatest(out V2PlayerEnvironmentSample env))
-                return 0f;
-
-            float muffle = Clamp01(env.FinalMuffling * scalar);
+            float muffle = Clamp01(Clamp01(environmentPathMuffle) * scalar);
             active = muffle > 0.001f;
             return muffle;
         }
 
-        // Engine env VOLUME muffle: the volume companion to ResolveEngineEnvMuffle. Same metric (the env probe's
-        // FinalMuffling at the player's CURRENT position, atmosphere-gated) but its OWN slider, returned as a 0..1
-        // attenuation that is multiplied into the engine distance gain. 0 (default) leaves engine volume unchanged.
-        private static float ResolveEngineEnvVolumeMuffle(RealisticSoundPlusSettings settings, float airPressure)
+        // Engine env VOLUME muffle: the volume companion to ResolveEngineEnvMuffle. Same environment path, same
+        // atmosphere gate, its OWN slider, returned as a 0..1 attenuation that is multiplied into the engine distance
+        // gain. 0 (default) leaves engine volume unchanged.
+        private static float ResolveEngineEnvVolumeMuffle(RealisticSoundPlusSettings settings, float airPressure, float environmentPathMuffle)
         {
             float scalar = settings?.EngineFilterEnvVolumeMuffleContribution ?? 0f;
             if (scalar <= 0f || airPressure <= 0f)
                 return 0f;
 
-            if (!V2PlayerEnvironmentTelemetry.TryGetLatest(out V2PlayerEnvironmentSample env))
-                return 0f;
+            return Clamp01(Clamp01(environmentPathMuffle) * scalar);
+        }
 
-            return Clamp01(env.FinalMuffling * scalar);
+        // The environment path of the direction group that owns this emitter, published by V2GridAudioState before
+        // each emitter update. 0 for an engine-filtered emitter no group owns (a vanilla engine cue, normally muted).
+        private static float ResolveEmitterEnvironmentPathMuffle(MyEntity3DSoundEmitter emitter)
+        {
+            return AudioEngineV2Runtime.TryGetEmitterEnvironmentPath(emitter, out V2EngineEnvironmentPathState path)
+                ? Clamp01(path.Muffle)
+                : 0f;
         }
 
         // Darken the engine cutoff toward its most-muffled air tone (the air-far cutoff) by the env-muffle amount, in

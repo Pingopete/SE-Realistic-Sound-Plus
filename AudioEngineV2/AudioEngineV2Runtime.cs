@@ -31,6 +31,8 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static readonly Dictionary<MyEntity3DSoundEmitter, Vector3D> V2EmitterPositions = new Dictionary<MyEntity3DSoundEmitter, Vector3D>();
         private static readonly Dictionary<MyEntity3DSoundEmitter, long> V2EmitterSourceGridIds = new Dictionary<MyEntity3DSoundEmitter, long>();
         private static readonly Dictionary<MyEntity3DSoundEmitter, long> V2EmitterSourceEntityIds = new Dictionary<MyEntity3DSoundEmitter, long>();
+        // The engine environment path of the direction group an emitter belongs to (one shared state per group).
+        private static readonly Dictionary<MyEntity3DSoundEmitter, V2EngineEnvironmentPathState> V2EmitterEnvironmentPaths = new Dictionary<MyEntity3DSoundEmitter, V2EngineEnvironmentPathState>();
         private static readonly HashSet<string> MutedVanillaCues = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static bool _loggedEnabled;
         private static bool _hasListener;
@@ -102,6 +104,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             V2EmitterPositions.Clear();
             V2EmitterSourceGridIds.Clear();
             V2EmitterSourceEntityIds.Clear();
+            V2EmitterEnvironmentPaths.Clear();
             MutedVanillaCues.Clear();
             _loggedEnabled = false;
             _hasListener = false;
@@ -568,6 +571,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             V2EmitterPositions.Remove(emitter);
             V2EmitterSourceGridIds.Remove(emitter);
             V2EmitterSourceEntityIds.Remove(emitter);
+            V2EmitterEnvironmentPaths.Remove(emitter);
         }
 
         public static bool IsV2Emitter(MyEntity3DSoundEmitter emitter)
@@ -659,6 +663,25 @@ namespace RealisticSoundPlus.AudioEngineV2
         {
             position = Vector3D.Zero;
             return emitter != null && V2EmitterPositions.TryGetValue(emitter, out position) && position != Vector3D.Zero;
+        }
+
+        // Set by the engine direction group that owns the emitter (V2GridAudioState) before every emitter update, so
+        // the engine filter reads the same environment path the group's volume used.
+        public static void SetEmitterEnvironmentPath(MyEntity3DSoundEmitter emitter, V2EngineEnvironmentPathState path)
+        {
+            if (emitter == null)
+                return;
+
+            if (path != null)
+                V2EmitterEnvironmentPaths[emitter] = path;
+            else
+                V2EmitterEnvironmentPaths.Remove(emitter);
+        }
+
+        public static bool TryGetEmitterEnvironmentPath(MyEntity3DSoundEmitter emitter, out V2EngineEnvironmentPathState path)
+        {
+            path = null;
+            return emitter != null && V2EmitterEnvironmentPaths.TryGetValue(emitter, out path) && path != null;
         }
 
         public static bool TryGetEmitterSourceIds(MyEntity3DSoundEmitter emitter, out long sourceGridId, out long sourceEntityId)

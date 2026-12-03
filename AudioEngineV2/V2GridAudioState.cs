@@ -481,6 +481,10 @@ namespace RealisticSoundPlus.AudioEngineV2
             private string _knownActiveDetailCue;
             private string _knownIdleDetailCue;
             private DateTime _lastKnownUtc = DateTime.MinValue;
+            // What lies between the listener and this ship on the line to this group's sound (rock, a hangar, another
+            // grid; not the ship's own blocks). Read by the two engine env sliders: the volume here, the filter through
+            // the group's emitters.
+            private readonly V2EngineEnvironmentPathState _environmentPath = new V2EngineEnvironmentPathState();
 
             public DirectionState(V2ThrustDirectionGroup direction, string routeLabel = null, bool collapseContributors = false, bool gridCentered = false)
             {
@@ -536,7 +540,8 @@ namespace RealisticSoundPlus.AudioEngineV2
                 RealisticSoundPlusSettings settings = SettingsManager.Current;
                 long sourceGridId = grid != null ? grid.EntityId : 0L;
                 long sourceEntityId = snapshot.Anchor != null ? snapshot.Anchor.EntityId : 0L;
-                float distanceGain = CalculateDistanceGain(listener, snapshot.Position, settings, sourceGridId, sourceEntityId);
+                float environmentMuffle = V2AuxSourceOcclusionTelemetry.ResolveEngineEnvironmentMuffle(_environmentPath, snapshot.Position, grid, snapshot.Anchor, listener.Position, settings, now);
+                float distanceGain = CalculateDistanceGain(listener, snapshot.Position, settings, sourceGridId, sourceEntityId, environmentMuffle);
                 float rawDetailCommand = Clamp01(snapshot.Command);
                 float detailCommand = MoveToward(_detailCommandValue, rawDetailCommand, ref _lastDetailCommandUpdateUtc, settings.V2DetailCommandSmoothingMs);
                 _detailCommandValue = detailCommand;
@@ -849,6 +854,7 @@ namespace RealisticSoundPlus.AudioEngineV2
 
                     try
                     {
+                        AudioEngineV2Runtime.SetEmitterEnvironmentPath(emitter.Emitter, _environmentPath);
                         emitter.Update(position, cueName, 0f, force2D, force3D, filterRoute, pitch);
                     }
                     catch (Exception ex)
@@ -905,6 +911,8 @@ namespace RealisticSoundPlus.AudioEngineV2
                 float emitterVolume = value;
                 try
                 {
+                    // Before the update: a voice (re)started inside it is filtered at once from this group's value.
+                    AudioEngineV2Runtime.SetEmitterEnvironmentPath(emitter.Emitter, _environmentPath);
                     emitter.Update(position, cueName, emitterVolume, force2D, force3D, filterRoute, pitch);
                 }
                 catch (Exception ex)
@@ -937,12 +945,12 @@ namespace RealisticSoundPlus.AudioEngineV2
                 AudioDiagnostics.RecordCueName(cueName, route, value, ExteriorSoundTransmission.Calculate(position), target, finalEmitterVolume, position);
             }
 
-            private static float CalculateDistanceGain(V2AudioListenerState listener, Vector3D position, RealisticSoundPlusSettings settings, long sourceGridId, long sourceEntityId)
+            private static float CalculateDistanceGain(V2AudioListenerState listener, Vector3D position, RealisticSoundPlusSettings settings, long sourceGridId, long sourceEntityId, float environmentMuffle)
             {
                 if (listener.Position == Vector3D.Zero || position == Vector3D.Zero)
                     return 1f;
 
-                return V2EngineFilterModel.CalculateDistanceGain(listener, position, settings, sourceGridId, sourceEntityId);
+                return V2EngineFilterModel.CalculateDistanceGain(listener, position, settings, sourceGridId, sourceEntityId, environmentMuffle);
             }
 
             private void LogDetailDiagnostics(RealisticSoundPlusSettings settings, V2AudioListenerState listener, DirectionSnapshot snapshot, float rawDetailCommand, float detailCommand, float activeInput, float idleInput, float idleTarget, float activeTarget, float distanceGain, float pitch, string idleVariant, string activeVariant, DateTime now)
@@ -960,7 +968,7 @@ namespace RealisticSoundPlus.AudioEngineV2
 
                 V2DebugLog.WriteEvent("detail", string.Format(
                     System.Globalization.CultureInfo.InvariantCulture,
-                    "{0} src={1} raw={2:0.00} cmd={3:0.00} cmdMs={4:0} activeIn={5:0.00} idleIn={6:0.000} idleTarget={7:0.000} activeTarget={8:0.000} idle={9}/{10:0.00} dist={11:0.0}/{12:0} dgain={13:0.00} dcurve={14:0.00} pitch={15:0.00} idleCue={16}/{17} activeCue={18}/{19}",
+                    "{0} src={1} raw={2:0.00} cmd={3:0.00} cmdMs={4:0} activeIn={5:0.00} idleIn={6:0.000} idleTarget={7:0.000} activeTarget={8:0.000} idle={9}/{10:0.00} dist={11:0.0}/{12:0} dgain={13:0.00} dcurve={14:0.00} pitch={15:0.00} idleCue={16}/{17} activeCue={18}/{19} envPath={20:0.00}/{21:0.00} out={22:0.0}m solid={23:0.0}m ray={24} sealed={25}",
                     _routeLabel,
                     snapshot.DetailLoadSource ?? "?",
                     rawDetailCommand,
@@ -980,7 +988,13 @@ namespace RealisticSoundPlus.AudioEngineV2
                     idleVariant,
                     snapshot.IdleDetailCue ?? "?",
                     activeVariant,
-                    snapshot.ActiveDetailCue ?? "?"));
+                    snapshot.ActiveDetailCue ?? "?",
+                    _environmentPath.Muffle,
+                    _environmentPath.Target,
+                    _environmentPath.OutsideMeters,
+                    _environmentPath.BlockedMeters,
+                    _environmentPath.RayBlocked ? "Y" : "N",
+                    _environmentPath.SealedRoom ? "Y" : "N"));
             }
 
             private static float CalculateDetailOutputGain(RealisticSoundPlusSettings settings)

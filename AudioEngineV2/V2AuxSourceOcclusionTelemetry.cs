@@ -162,6 +162,8 @@ namespace RealisticSoundPlus.AudioEngineV2
             _airPathFound = 0L;
             _airPathMerged = 0L;
             _thinSealHits = 0L;
+            _perfEngineEnvProbes = 0L;
+            EngineConstructGrids.Clear();
         }
 
         public static void Update()
@@ -239,7 +241,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             double tickToMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             string summary = string.Format(
                 CultureInfo.InvariantCulture,
-                "aux rayState={4}/{5} rangeFar={0} rays={1} voxel={2} thick={3} airPath={6}/{7} thinSeal={8} | PERF/s calc={15} rays={16} floods={17} floodMs={18:0.0} sealedShort={19} deferBudget={20} repo[{9}:pv={10} R={11} b={12:0.00} mv={13:0.0}m air={14:0.0}m]",
+                "aux rayState={4}/{5} rangeFar={0} rays={1} voxel={2} thick={3} airPath={6}/{7} thinSeal={8} | PERF/s calc={15} rays={16} floods={17} floodMs={18:0.0} sealedShort={19} deferBudget={20} engineEnv={21} repo[{9}:pv={10} R={11} b={12:0.00} mv={13:0.0}m air={14:0.0}m]",
                 _rangeRejects,
                 _pathRays,
                 _voxelEstimates,
@@ -260,13 +262,15 @@ namespace RealisticSoundPlus.AudioEngineV2
                 _perfFloodsRun,
                 _perfFloodTicks * tickToMs,
                 _perfSealedShort,
-                _perfDeferBudget);
+                _perfDeferBudget,
+                _perfEngineEnvProbes);
             _perfCalcCalls = 0;
             _perfRaysRun = 0;
             _perfFloodsRun = 0;
             _perfFloodTicks = 0;
             _perfSealedShort = 0;
             _perfDeferBudget = 0;
+            _perfEngineEnvProbes = 0;
             return summary;
         }
 
@@ -1455,7 +1459,24 @@ namespace RealisticSoundPlus.AudioEngineV2
 
         private static PathProbeMeasurement ProbeSinglePath(Vector3D source, Vector3D listener, RealisticSoundPlusSettings settings, float structureThicknessScale, float sourceClearRadius)
         {
-            PathProbeMeasurement measurement = new PathProbeMeasurement
+            Vector3D path = listener - source;
+            double length = path.Length();
+            if (length <= 0.5)
+                return OpenMeasurement();
+
+            // Listener is at/just outside the source block itself: there is no room for occluding
+            // structure between them, so report open rather than letting the probe graze the source
+            // block's own cells (which previously caused phantom close-range muffling).
+            if (length <= Math.Max(0.75f, sourceClearRadius + SourceClearMargin) + 0.75)
+                return OpenMeasurement();
+
+            ComputeProbeEndpoints(source, listener, sourceClearRadius, out Vector3D from, out Vector3D to);
+            return MeasureProbeSegment(from, to, settings, structureThicknessScale);
+        }
+
+        private static PathProbeMeasurement OpenMeasurement()
+        {
+            return new PathProbeMeasurement
             {
                 Open = 1,
                 Blocked = 0,
@@ -1464,19 +1485,15 @@ namespace RealisticSoundPlus.AudioEngineV2
                 WeightedBlockedMeters = 0f,
                 MainRayBlocked = false
             };
+        }
 
-            Vector3D path = listener - source;
-            double length = path.Length();
-            if (length <= 0.5)
-                return measurement;
-
-            // Listener is at/just outside the source block itself: there is no room for occluding
-            // structure between them, so report open rather than letting the probe graze the source
-            // block's own cells (which previously caused phantom close-range muffling).
-            if (length <= Math.Max(0.75f, sourceClearRadius + SourceClearMargin) + 0.75)
-                return measurement;
-
-            ComputeProbeEndpoints(source, listener, sourceClearRadius, out Vector3D from, out Vector3D to);
+        // The path check's measurement of one straight stretch, from = the source side, to = the listener side:
+        // physics ray, measured solid thickness (grid cells + weighted voxel), window/panel boost, thickness
+        // transmission. Block sounds reach it through ProbeSinglePath (which first skips the source's own block);
+        // the engine environment path calls it directly on the stretch outside the engines' ship.
+        private static PathProbeMeasurement MeasureProbeSegment(Vector3D from, Vector3D to, RealisticSoundPlusSettings settings, float structureThicknessScale)
+        {
+            PathProbeMeasurement measurement = OpenMeasurement();
             float blockThicknessScale = Math.Max(0.1f, structureThicknessScale);
             float voxelWeight = NormalizeVoxelWeight(settings.PlayerFilterBlockVoxelOcclusionWeight);
             _pathRays = SaturatingIncrement(_pathRays);
@@ -1765,6 +1782,223 @@ namespace RealisticSoundPlus.AudioEngineV2
             return value < VoxelOcclusionMinUsefulWeight ? 0f : value;
         }
 
+        // =============================================================================================================
+        // ENGINE ENVIRONMENT PATH: what the "Engine Env Muffle" and "Engine Env Volume" sliders read.
+        //
+        // The block path check above, applied to a ship's engines. It uses the same straight-line measurement
+        // (MeasureProbeSegment) and the same shaping a block sound gets in Calculate: occlusion curve, structure-aware
+        // near field, sealed-room extra, occlusion strength, near-source limit and smoothing. It reads the same
+        // settings and shares the same per-window probe budget.
+        //
+        // One difference: only the stretch of the listener -> engine line that lies OUTSIDE the engines' own ship is
+        // measured, up to where the line reaches the block bounds of any grid in that ship's mechanical construct.
+        // The ship's own blocks belong to the engine model, whose hull leg carries the engines through the seat, your
+        // feet and the cabin air. Counted here, they would put the whole hull between the cockpit and the engines.
+        // What is measured is the environment between you and that ship: rock, a hangar, another grid. The sealed-room
+        // extra applies as it does for blocks, because the engines are outside the sealed room you are in.
+        //
+        // This replaced the sky probe's FinalMuffling, which measures how covered the sky is above the CAMERA. That
+        // number knows nothing about where the engines are. Flying down a mine shaft muffled your own engines more with
+        // every metre of rock overhead, in first and third person, with the engines in plain sight (logged: the sky
+        // probe read ~0.02 on the surface and 0.3-0.5 in the shaft; the engines fell from ~3,500 Hz to 200-600 Hz).
+        // =============================================================================================================
+
+        // Below this, an outside stretch leaves no room for anything between you and the ship.
+        private const double EngineEnvMinOutsideMeters = 0.5;
+        // Grid block bounds are inflated by this so the measured stretch stops clear of the hull's outer faces.
+        private const double EngineEnvConstructMargin = 0.25;
+        private static readonly List<VRage.Game.ModAPI.IMyCubeGrid> EngineConstructGrids = new List<VRage.Game.ModAPI.IMyCubeGrid>();
+        private static long _perfEngineEnvProbes;
+
+        // Game thread only (physics ray). V2GridAudioState calls it once per engine direction group per update and
+        // publishes the result on that group's emitters for the engine filter (AudioEngineV2Runtime). source = where the
+        // group's sound plays from; anchor = the group's representative thruster (its room is what the sealed-room
+        // extra compares). Returns the smoothed 0..1 muffle that the two sliders multiply.
+        internal static float ResolveEngineEnvironmentMuffle(V2EngineEnvironmentPathState state, Vector3D source, MyCubeGrid sourceGrid, MyEntity anchor, Vector3D listener, RealisticSoundPlusSettings settings, DateTime now)
+        {
+            if (state == null)
+                return 0f;
+
+            // Nothing reads it with both sliders at 0: skip the probe and report open.
+            bool used = settings != null
+                && (settings.EngineFilterAirEnvironmentOcclusionContribution > 0f || settings.EngineFilterEnvVolumeMuffleContribution > 0f);
+            if (!used || source == Vector3D.Zero || listener == Vector3D.Zero)
+            {
+                state.Measured = false;
+                state.Target = 0f;
+                state.Muffle = 0f;
+                state.SmoothedUtc = DateTime.MinValue;
+                return 0f;
+            }
+
+            if (now - _probeBudgetWindowStartUtc >= ProbeBudgetWindow)
+            {
+                _probeBudgetWindowStartUtc = now;
+                _probesThisWindow = 0;
+            }
+
+            if (!_cacheOnlyProbe && (!state.Measured || now - state.LastProbeUtc >= PathProbeInterval))
+                MeasureEngineEnvironment(state, source, sourceGrid, anchor, listener, settings, now);
+
+            // The same smoothing a block source gets (SmoothOcclusion): PlayerFilterBlockOcclusionSmoothingMs, snapping
+            // after a gap.
+            float target = state.Measured ? state.Target : 0f;
+            float timeConstantMs = Math.Max(0f, settings.PlayerFilterBlockOcclusionSmoothingMs);
+            if (state.SmoothedUtc == DateTime.MinValue || timeConstantMs <= 0.001f || now - state.SmoothedUtc > OcclusionSmoothingResetGap)
+            {
+                state.Muffle = target;
+            }
+            else
+            {
+                float elapsedMs = (float)Math.Max(0.0, (now - state.SmoothedUtc).TotalMilliseconds);
+                state.Muffle = Clamp01(state.Muffle + (target - state.Muffle) * Clamp01(elapsedMs / timeConstantMs));
+            }
+
+            state.SmoothedUtc = now;
+            return state.Muffle;
+        }
+
+        private static void MeasureEngineEnvironment(V2EngineEnvironmentPathState state, Vector3D source, MyCubeGrid sourceGrid, MyEntity anchor, Vector3D listener, RealisticSoundPlusSettings settings, DateTime now)
+        {
+            Vector3D path = source - listener;
+            double distance = path.Length();
+            Vector3D direction = distance > 0.001 ? path / distance : Vector3D.Zero;
+            double outside = distance > 0.001 ? ResolveOutsideStretch(listener, direction, distance, sourceGrid) : 0.0;
+
+            PathProbeMeasurement measurement;
+            if (outside < EngineEnvMinOutsideMeters)
+            {
+                measurement = OpenMeasurement();
+            }
+            else
+            {
+                if (_probesThisWindow >= MaxProbesPerWindow)
+                {
+                    // Over budget: keep the held value; still due, so it re-probes on a later update.
+                    _perfDeferBudget = SaturatingIncrement(_perfDeferBudget);
+                    return;
+                }
+
+                _probesThisWindow++;
+                _perfRaysRun = SaturatingIncrement(_perfRaysRun);
+                _perfEngineEnvProbes = SaturatingIncrement(_perfEngineEnvProbes);
+                Vector3D shipSide = listener + direction * outside;
+                Vector3D listenerSide = listener + direction * Math.Min(0.35, outside * 0.1);
+                measurement = MeasureProbeSegment(shipSide, listenerSide, settings, settings.PlayerFilterBlockStructureThicknessScale);
+            }
+
+            // Calculate's shaping for a block source; the engine air range stands in for the block's audible range.
+            float thicknessScale = Math.Max(0.1f, settings.PlayerFilterBlockStructureThicknessScale);
+            float blockedMeters = measurement.TotalWeight <= 0.001f ? 0f : Math.Max(0f, measurement.WeightedBlockedMeters / measurement.TotalWeight);
+            float openFraction = measurement.TotalWeight <= 0.001f ? 1f : Clamp01(measurement.OpenWeight / measurement.TotalWeight);
+            float continuous = Clamp01((float)Math.Pow(Clamp01(1f - openFraction), Math.Max(0.1f, settings.PlayerFilterBlockOcclusionCurve)));
+            float nearFieldScale = CalculateNearFieldOcclusionScale((float)distance, settings.EngineFilterAirRange);
+            nearFieldScale = CalculateStructureAwareNearFieldScale(nearFieldScale, measurement.MainRayBlocked, measurement.Blocked, blockedMeters, thicknessScale);
+            continuous *= nearFieldScale;
+
+            bool sealedRoom = IsEngineOutsideListenerSealedRoom(listener, source, anchor);
+            float sealedExtra = sealedRoom ? settings.PlayerFilterBlockSealedFactor : 0f;
+            float muffle = ApplyOcclusionStrength(Clamp01(continuous + (1f - continuous) * sealedExtra), settings.PlayerFilterOcclusionStrength);
+            muffle = LimitNearSourceMuffling(muffle, (float)distance, openFraction, blockedMeters, thicknessScale);
+
+            state.Measured = true;
+            state.LastProbeUtc = now;
+            state.Target = muffle;
+            state.OutsideMeters = (float)outside;
+            state.BlockedMeters = blockedMeters;
+            state.OpenFraction = openFraction;
+            state.RayBlocked = measurement.MainRayBlocked;
+            state.SealedRoom = sealedRoom;
+        }
+
+        // Distance along the listener -> engine line to where it first reaches the block bounds of the engines' ship:
+        // any grid of its mechanical construct, so rotor, piston and suspension subgrids count as the ship. 0 when the
+        // listener is already inside those bounds (seated, walking inside, a camera tucked against the hull). The
+        // whole line when the ship is unknown or the line never reaches it.
+        private static double ResolveOutsideStretch(Vector3D listener, Vector3D direction, double distance, MyCubeGrid sourceGrid)
+        {
+            if (sourceGrid == null || sourceGrid.MarkedForClose)
+                return distance;
+
+            EngineConstructGrids.Clear();
+            try
+            {
+                MyAPIGateway.GridGroups?.GetGroup(sourceGrid, VRage.Game.ModAPI.GridLinkTypeEnum.Mechanical, EngineConstructGrids);
+            }
+            catch
+            {
+                EngineConstructGrids.Clear();
+            }
+
+            if (EngineConstructGrids.Count == 0)
+                EngineConstructGrids.Add(sourceGrid);
+
+            double entry = distance;
+            for (int i = 0; i < EngineConstructGrids.Count; i++)
+            {
+                double? hit = EntryDistance(EngineConstructGrids[i] as MyEntity, listener, direction);
+                if (hit.HasValue && hit.Value < entry)
+                    entry = hit.Value;
+            }
+
+            EngineConstructGrids.Clear();
+            return Math.Max(0.0, entry);
+        }
+
+        // Distance from origin along a unit direction to where it enters the grid's block bounds (inflated by
+        // EngineEnvConstructMargin), 0 if origin is inside them, null if it never does. Tested in grid-local space, so
+        // the bounds are the grid's own oriented box, not a loose world-axis box.
+        private static double? EntryDistance(MyEntity grid, Vector3D origin, Vector3D direction)
+        {
+            if (grid == null || grid.PositionComp == null)
+                return null;
+
+            try
+            {
+                MatrixD worldToLocal = grid.PositionComp.WorldMatrixNormalizedInv;
+                Vector3D localOrigin = Vector3D.Transform(origin, worldToLocal);
+                Vector3D localDirection = Vector3D.TransformNormal(direction, worldToLocal);
+                BoundingBox bounds = grid.PositionComp.LocalAABB;
+                BoundingBoxD box = new BoundingBoxD((Vector3D)bounds.Min, (Vector3D)bounds.Max);
+                box.Inflate(EngineEnvConstructMargin);
+                return box.Intersects(new RayD(localOrigin, localDirection));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // Calculate's sealed-room test for a block source: the listener is in a sealed room and the engines are not in
+        // it. The room is looked up at the group's representative thruster (anchor), not at the group's blended sound
+        // position, which can sit inside a cabin between thrusters.
+        private static bool IsEngineOutsideListenerSealedRoom(Vector3D listener, Vector3D source, MyEntity anchor)
+        {
+            if (!V2PlayerEnvironmentTelemetry.TryGetLatest(out V2PlayerEnvironmentSample playerSample) || !playerSample.SealedEstimate)
+                return false;
+
+            Vector3D roomProbe = source;
+            long roomProbeEntityId = 0L;
+            try
+            {
+                if (anchor != null && anchor.PositionComp != null)
+                {
+                    Vector3D anchorPosition = anchor.PositionComp.GetPosition();
+                    if (anchorPosition != Vector3D.Zero)
+                    {
+                        roomProbe = anchorPosition;
+                        roomProbeEntityId = anchor.EntityId;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return V2PlayerEnvironmentTelemetry.TryCompareOxygenRooms(listener, roomProbe, out bool sameRoom, out _, roomProbeEntityId)
+                && !sameRoom;
+        }
+
         private struct PathProbeMeasurement
         {
             public int Open;
@@ -1814,5 +2048,22 @@ namespace RealisticSoundPlus.AudioEngineV2
             public float Muffle;
             public DateTime UpdatedUtc;
         }
+    }
+
+    // One engine direction group's engine environment path (owned by V2GridAudioState's DirectionState, shared by
+    // that group's emitters through AudioEngineV2Runtime): the held measurement, the smoothed value the engine sliders
+    // multiply, and what the last probe saw, for the ledger and debug log.
+    internal sealed class V2EngineEnvironmentPathState
+    {
+        public bool Measured;                              // a measurement is held
+        public DateTime LastProbeUtc = DateTime.MinValue;
+        public DateTime SmoothedUtc = DateTime.MinValue;
+        public float Target;                               // latest shaped measurement, 0..1
+        public float Muffle;                               // smoothed value, 0..1
+        public float OutsideMeters;                        // length of the listener -> engine line outside the engines' ship
+        public float BlockedMeters;                        // solid measured along that stretch (grid + weighted voxel)
+        public float OpenFraction;
+        public bool RayBlocked;
+        public bool SealedRoom;                            // listener in a sealed room the engines are outside of
     }
 }

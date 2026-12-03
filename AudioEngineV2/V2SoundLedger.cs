@@ -838,6 +838,17 @@ namespace RealisticSoundPlus.AudioEngineV2
                 Json.B("rspEmitter", true);
             if (track.IsEngineEmitter)
                 Json.B("engineEmitter", true);
+            // Engine environment path (what the Engine Env sliders multiply): smoothed muffle, the stretch of the line
+            // outside the engines' ship, the solid measured along it, and whether the sealed-room extra applied.
+            if (track.IsEngineEmitter && AudioEngineV2Runtime.TryGetEmitterEnvironmentPath(emitter, out V2EngineEnvironmentPathState envPath))
+            {
+                Json.Obj("envPath")
+                    .N("muff", envPath.Muffle, 2)
+                    .N("out", envPath.OutsideMeters, 1)
+                    .N("solid", envPath.BlockedMeters, 1)
+                    .B("sealed", envPath.SealedRoom)
+                    .Close();
+            }
             if (includeGameVerdict)
             {
                 Json.B("realistic", realistic);
