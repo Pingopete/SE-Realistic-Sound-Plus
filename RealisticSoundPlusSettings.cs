@@ -141,7 +141,8 @@ namespace RealisticSoundPlus
         public float PlayerFilterBlockContactFrequency { get; set; } = 80f;
         // Seated in an enclosed cockpit, camera inside: air level the player's own sounds (menu, suit) are heard in.
         public float PlayerFilterCockpitCabinAir { get; set; } = 1f;
-        // Governed block sounds: always the arcade recording and no game filter effect (see BlockCueSelectionPatch).
+        // Governed sounds (blocks, the character, hand tools - anything the mod filters, never engines or UI): always
+        // the arcade recording and no game filter effect (see BlockCueSelectionPatch).
         // XML-only escape hatch; false hands cue and effect selection back to the game.
         public bool PlayerFilterBlockUnifiedCue { get; set; } = true;
         // Low-pass added to block sounds while the helmet is closed (the game's own helmet filter is 1800 Hz).

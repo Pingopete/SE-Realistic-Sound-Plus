@@ -453,11 +453,26 @@ namespace RealisticSoundPlus.AudioEngineV2
                 _dCategory = "local";
                 _dReason = "player-cue";
                 _dDetail = null;
-                if (TryCalculatePlayerLocal(cueName, score, settings, true, out sample))
+                if (TryCalculatePlayerLocal(voice, cueName, score, settings, true, out sample))
                     return true;
 
-                _dDetail = "air-full-nothing-to-muffle";
+                _dDetail = _dDetail ?? "air-full-nothing-to-muffle";
                 return false;
+            }
+
+            // Weather played from an emitter that is not a block (weather mods play their wind loops from the
+            // player's own character: Stormwall_WindHeavy / _WindLight in Pete's mark of 2026-12-01) is the world
+            // outside, not a machine standing next to the listener. Left to the physical-emitter rule below it was
+            // judged "block, same room, nothing in the way" and stayed wide open inside a sealed room while the
+            // game's own ambience next to it was muffled to 58 Hz.
+            if (settings.PlayerFilterEnvironmentEnabled
+                && V2AuxCueClassifier.IsEnvironmentCue(cueName)
+                && !IsPlayedFromBlock(voice))
+            {
+                _dCategory = "env";
+                _dReason = "env-cue-off-block";
+                _dDetail = null;
+                return TryCalculateEnvironment(cueName, score, settings, out sample);
             }
 
             if (settings.PlayerFilterBlockEnabled && TryCalculatePhysicalBlockEmitter(voice, cueName, score, settings, out sample))
@@ -482,7 +497,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                 _dCategory = "local";
                 _dReason = "action-cue-no-emitter";
                 _dDetail = null;
-                if (TryCalculatePlayerLocal(cueName, score, settings, false, out sample))
+                if (TryCalculatePlayerLocal(voice, cueName, score, settings, false, out sample))
                     return true;
 
                 _dDetail = "air-full-nothing-to-muffle";
@@ -536,6 +551,17 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             V2BlockSoundSourceResolver.RecordPhysicalEmitterBlock();
             return true;
+        }
+
+        // True when the voice's emitter belongs to a block or a grid (a sound block playing a wind sample stays a
+        // block sound). No emitter, or one on a character / floating object / nothing, is not a block.
+        private static bool IsPlayedFromBlock(IMySourceVoice voice)
+        {
+            if (!RspDynamicAudioFilters.TryResolveEmitter(voice, out MyEntity3DSoundEmitter emitter) || emitter == null)
+                return false;
+
+            VRage.ModAPI.IMyEntity entity = emitter.Entity;
+            return entity is VRage.Game.ModAPI.IMyCubeBlock || entity is VRage.Game.ModAPI.IMyCubeGrid;
         }
 
         private static bool IsReliablePhysicalEmitter(MyEntity3DSoundEmitter emitter)
@@ -859,7 +885,7 @@ namespace RealisticSoundPlus.AudioEngineV2
         // playerOwnSound: true for the player's own sounds (menu/HUD, suit, movement) - those get the enclosed-cockpit
         // rule. False for an action cue whose emitter could not be resolved (e.g. a ship drill for a frame or two):
         // it is not known to be inside the cockpit, so it must not be un-muffled by it.
-        private static bool TryCalculatePlayerLocal(string cueName, float score, RealisticSoundPlusSettings settings, bool playerOwnSound, out V2PlayerFilterSample sample)
+        private static bool TryCalculatePlayerLocal(IMySourceVoice voice, string cueName, float score, RealisticSoundPlusSettings settings, bool playerOwnSound, out V2PlayerFilterSample sample)
         {
             sample = default(V2PlayerFilterSample);
             float localAtmosphere = 1f;
@@ -869,7 +895,29 @@ namespace RealisticSoundPlus.AudioEngineV2
             localAtmosphere = GetEffectiveAtmosphere(localAtmosphere, settings);
             if (playerOwnSound)
                 localAtmosphere = Math.Max(localAtmosphere, ResolveCockpitCabinAir(settings));
+            // Breathing, choking, the visor's own clunk: heard inside the helmet / your own head, not through the room's
+            // air. They were following the room down to 115 Hz as it vented (Pete's log, 2026-12-02).
+            if (playerOwnSound && IsInsideHelmetCue(voice))
+            {
+                _dDetail = "inside-helmet";
+                return false;
+            }
+
             float muffle = Clamp01(1f - localAtmosphere);
+            float frequency = V2AirPressure.ToneCutoff(localAtmosphere, settings.Filter2Frequency, settings);
+
+            // A governed character / tool emitter no longer gets the game's helmet effect (whose on/off restarted
+            // the sound); the closed visor's dulling is applied here instead, as for block sounds.
+            if (_helmetBlend > 0.001f
+                && settings.PlayerFilterHelmetCutoff < settings.Filter2Frequency
+                && IsHelmetDulledGovernedVoice(voice))
+            {
+                float withHelmet = V2AirPressure.SeriesCutoff(frequency, settings.PlayerFilterHelmetCutoff, settings.Filter2Frequency);
+                frequency = BlendCutoff(frequency, withHelmet, _helmetBlend);
+                if (muffle <= FilterBypassMuffle)
+                    muffle = FilterBypassMuffle + 0.01f;
+            }
+
             if (muffle <= FilterBypassMuffle)
                 return false;
 
@@ -881,7 +929,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                 Distance = 0f,
                 Muffle = muffle,
                 // The player's own sounds have no wall in the way: level and tone are the shared pressure curve.
-                Frequency = V2AirPressure.ToneCutoff(localAtmosphere, settings.Filter2Frequency, settings),
+                Frequency = frequency,
                 Q = settings.Filter2Q,
                 LocalAtmosphere = localAtmosphere,
                 OpenFraction = 1f,
@@ -918,6 +966,10 @@ namespace RealisticSoundPlus.AudioEngineV2
                 LastVoiceVolumeSignatures.Remove(voice);
             }
 
+            VoiceGainBox gainBox = VoiceGains.GetOrCreateValue(voice);
+            float gameBase = gainBox.GameBase;
+            if (gameBase >= 0f)
+                BaseVoiceMultipliers[voice] = gameBase;   // the game keeps writing its own multiplier: that is the base
             if (!BaseVoiceMultipliers.TryGetValue(voice, out float baseMultiplier))
             {
                 baseMultiplier = voice.VolumeMultiplier;
@@ -944,6 +996,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             sample.RequestedOutput = observedVolume * target;
             sample.EffectiveOutput = observedVolume * voice.VolumeMultiplier;
             float smoothedTarget = SmoothVolumeMultiplier(voice, target, sample.Category, newlyBound);
+            gainBox.Gain = controlBase > 0.001f ? smoothedTarget / controlBase : gain;
             // Field comparison instead of a per-call string.Format signature (same 1/1000 quantization). Same dedup,
             // no allocation; the explicit VolumeMultiplier delta check below still guards the actual skip.
             string normalizedCategory = sample.Category ?? "?";
@@ -973,6 +1026,13 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             FilterSmoothingStates.Remove(voice);
             VolumeSmoothingStates.Remove(voice);
+
+            if (VoiceGains.TryGetValue(voice, out VoiceGainBox gainBox))
+            {
+                gainBox.Gain = -1f;   // released: the game's own writes pass straight through again
+                if (gainBox.GameBase >= 0f)
+                    BaseVoiceMultipliers[voice] = gainBox.GameBase;
+            }
 
             if (BaseVoiceMultipliers.TryGetValue(voice, out float baseMultiplier) && voice.IsValid)
                 voice.VolumeMultiplier = baseMultiplier;
@@ -1405,47 +1465,120 @@ namespace RealisticSoundPlus.AudioEngineV2
             Samples.Clear();
         }
 
-        // Which block emitters does the mod govern outright (one recording, no game filter effect)? A block's own
-        // world sound: not a thruster / engine layer, not UI, not the player's own sounds. Decided per sound pair
-        // and cached - this is asked for every looping emitter on every update.
+        // Which emitters does the mod govern outright: one recording (always the arcade one) and no game filter
+        // effect? Any emitter whose sound this runtime itself filters for air pressure - a block's own sound, the
+        // player's character (jetpack, footsteps, jump, helmet), a hand tool or other world emitter - but never a
+        // thruster / engine layer (the engine runtime owns those) or UI. The game otherwise swaps the "Real" and "Arc"
+        // recordings, and its filter effect, on its own void / air / visor test and restarts the sound each time:
+        // the jetpack jumped from RealPlayJetRun (base volume 0.15) to ArcPlayJetRun (0.2) the instant Pete's room
+        // stopped being "void" (2026-12-02), in the middle of the mod's smooth pressure ramp. The pair facts are
+        // cached per sound pair - this is asked for every looping emitter on every update.
         private sealed class GovernedPair
         {
-            public bool Governed;
+            public bool Usable;            // has an arcade recording, not an engine / UI cue, not a one-mode cue
+            public bool BlockRule;         // the rule block emitters always used
+            public bool ActionCue;
+            public bool PlayerLocalCue;
+            public bool EnvironmentCue;
+            public bool HelmetModifiable;  // the game would dull it behind a closed visor
         }
 
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MySoundPair, GovernedPair> GovernedPairs = new System.Runtime.CompilerServices.ConditionalWeakTable<MySoundPair, GovernedPair>();
 
-        internal static bool GovernsBlockEmitter(MyEntity3DSoundEmitter emitter, MySoundPair pair)
+        internal static bool GovernsEmitter(MyEntity3DSoundEmitter emitter, MySoundPair pair)
         {
             RealisticSoundPlusSettings settings = SettingsManager.Current;
-            if (settings == null || !settings.PlayerFilterEnabled || !settings.PlayerFilterBlockEnabled || !settings.PlayerFilterBlockUnifiedCue)
+            if (settings == null || !settings.PlayerFilterEnabled || !settings.PlayerFilterBlockUnifiedCue)
                 return false;
 
-            if (emitter == null || pair == null || !(emitter.Entity is MyCubeBlock) || AudioEngineV2Runtime.IsV2Emitter(emitter))
+            if (emitter == null || pair == null || AudioEngineV2Runtime.IsV2Emitter(emitter))
                 return false;
 
-            return GovernedPairs.GetValue(pair, ClassifyPair).Governed;
+            GovernedPair info = GovernedPairs.GetValue(pair, ClassifyPair);
+            if (!info.Usable)
+                return false;
+
+            // Mirror TryClassifyAndCalculate: govern only what one of its enabled rules will actually filter.
+            VRage.Game.Entity.MyEntity entity = emitter.Entity;
+            if (entity is MyCubeBlock)
+                return settings.PlayerFilterBlockEnabled && info.BlockRule;
+            if (info.ActionCue && settings.PlayerFilterBlockEnabled)
+                return true;
+            if (info.PlayerLocalCue)
+                return settings.PlayerFilterLocalEnabled;
+            if (info.EnvironmentCue)
+                return settings.PlayerFilterEnvironmentEnabled;
+            if (entity is Sandbox.Game.Entities.Character.MyCharacter)
+                return false;   // a character sound no rule claims stays the game's
+            return settings.PlayerFilterBlockEnabled;   // any other physical emitter: the block path
+        }
+
+        // True when the voice is played by an emitter the mod governs AND its sound is one a closed visor dulls -
+        // the game's helmet effect was removed from it, so the mod has to apply the helmet low-pass itself.
+        private static bool IsHelmetDulledGovernedVoice(IMySourceVoice voice)
+        {
+            if (!RspDynamicAudioFilters.TryResolveEmitter(voice, out MyEntity3DSoundEmitter emitter) || emitter == null)
+                return false;
+
+            MySoundPair pair = emitter.SoundPair;
+            return pair != null && GovernsEmitter(emitter, pair) && GovernedPairs.GetValue(pair, ClassifyPair).HelmetModifiable;
         }
 
         private static GovernedPair ClassifyPair(MySoundPair pair)
         {
-            bool governed = false;
+            GovernedPair info = new GovernedPair();
             try
             {
                 string cue = pair.Arcade.IsNull ? null : pair.Arcade.ToString();
-                governed = !string.IsNullOrWhiteSpace(cue)
-                    && cue != "NullOrEmpty"
-                    && !V2AuxCueClassifier.IsEngineCue(cue)
-                    && !EngineAudioClassifier.IsKnownEngineCue(cue)
+                if (string.IsNullOrWhiteSpace(cue) || cue == "NullOrEmpty")
+                    return info;
+
+                VRage.Data.Audio.MySoundData arcadeData = MyAudio.Static?.GetCue(pair.Arcade);
+                VRage.Data.Audio.MySoundData realisticData = pair.Realistic.IsNull ? null : MyAudio.Static?.GetCue(pair.Realistic);
+                bool oneMode = realisticData != null && realisticData.AlwaysUseOneMode;   // the game never swaps it
+                bool engine = V2AuxCueClassifier.IsEngineCue(cue) || EngineAudioClassifier.IsKnownEngineCue(cue);
+                bool ui = V2AuxCueClassifier.IsNonWorldCue(cue) && !V2AuxCueClassifier.IsImmersiveUiCue(cue);
+
+                info.ActionCue = V2AuxCueClassifier.IsControllableActionCue(cue);
+                info.PlayerLocalCue = V2AuxCueClassifier.IsPlayerLocalCue(cue);
+                info.EnvironmentCue = V2AuxCueClassifier.IsEnvironmentCue(cue);
+                info.HelmetModifiable = arcadeData == null || arcadeData.ModifiableByHelmetFilters;
+                info.Usable = arcadeData != null && !oneMode && !engine && !ui;
+                info.BlockRule = info.Usable
                     && !V2AuxCueClassifier.IsNonWorldCue(cue)
-                    && (!V2AuxCueClassifier.IsPlayerLocalCue(cue) || V2AuxCueClassifier.IsControllableActionCue(cue));
+                    && (!info.PlayerLocalCue || info.ActionCue);
             }
             catch
             {
-                governed = false;
+                info.Usable = false;
             }
 
-            return new GovernedPair { Governed = governed };
+            return info;
+        }
+
+        // Sounds the game plays INSIDE the helmet (breathing, visor open/close, choking): MySoundData marks them as
+        // not dulled by helmet filters. Behind a closed visor they are carried by the suit's own air, not the room's.
+        // Concurrent: the bind-time pre-filter can run the classifier on the sound thread.
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<MyCueId, bool> InsideHelmetCues = new System.Collections.Concurrent.ConcurrentDictionary<MyCueId, bool>();
+
+        private static bool IsInsideHelmetCue(IMySourceVoice voice)
+        {
+            try
+            {
+                MyCueId cue = voice.CueEnum;
+                if (!InsideHelmetCues.TryGetValue(cue, out bool inside))
+                {
+                    VRage.Data.Audio.MySoundData data = MyAudio.Static?.GetCue(cue);
+                    inside = data != null && !data.ModifiableByHelmetFilters;
+                    InsideHelmetCues.TryAdd(cue, inside);
+                }
+
+                return inside;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         // Helmet: 0 = open, 1 = closed, slewed so opening / closing the visor is a quick glide. The game's own
@@ -1486,8 +1619,16 @@ namespace RealisticSoundPlus.AudioEngineV2
 
         internal static void MarkVoiceBound(IMySourceVoice voice)
         {
-            if (voice != null)
-                VoiceBindMarks.GetOrCreateValue(voice).BoundTicks = DateTime.UtcNow.Ticks;
+            if (voice == null)
+                return;
+
+            VoiceBindMarks.GetOrCreateValue(voice).BoundTicks = DateTime.UtcNow.Ticks;
+            // Voices are pooled: a new sound on this voice must not inherit the last one's level control.
+            if (VoiceGains.TryGetValue(voice, out VoiceGainBox gainBox))
+            {
+                gainBox.Gain = -1f;
+                gainBox.GameBase = -1f;
+            }
         }
 
         private static bool ConsumeVoiceBound(IMySourceVoice voice)
@@ -1504,6 +1645,38 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static bool HasPendingBind(IMySourceVoice voice)
         {
             return VoiceBindMarks.TryGetValue(voice, out VoiceBindMark mark) && mark.BoundTicks > mark.ConsumedTicks;
+        }
+
+        // The game writes some emitters' VolumeMultiplier every frame - the character's movement / jetpack emitter is
+        // set back to 1 on every PlayStateSound - straight through to the voice, wiping the mod's level until its next
+        // 50 ms pass. In Pete's log of 2026-12-02 the jetpack in a near-vacuum room swung between x0.07 (mod) and x0.98
+        // (game) several times a second. The game's value is the BASE; the mod's gain belongs on top of it. These
+        // boxes carry the mod's current gain to the moment right after the game's write (see
+        // CharacterSoundVolumePatch) and the game's latest base back to the next pass.
+        private sealed class VoiceGainBox
+        {
+            public volatile float Gain = -1f;       // < 0: the mod is not controlling this voice's level
+            public volatile float GameBase = -1f;   // < 0: the game has not rewritten it since the mod took over
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IMySourceVoice, VoiceGainBox> VoiceGains = new System.Runtime.CompilerServices.ConditionalWeakTable<IMySourceVoice, VoiceGainBox>();
+
+        // Call right after the game has set emitter.VolumeMultiplier: keeps the mod's gain on top of the game's value.
+        internal static void ReapplyGainAfterGameWrite(MyEntity3DSoundEmitter emitter)
+        {
+            IMySourceVoice voice = emitter?.Sound;
+            if (voice == null || !voice.IsValid || !VoiceGains.TryGetValue(voice, out VoiceGainBox box))
+                return;
+
+            float gain = box.Gain;
+            if (gain < 0f)
+                return;
+
+            float gameBase = emitter.VolumeMultiplier;
+            box.GameBase = gameBase;
+            float wanted = Clamp(gameBase * gain, 0f, 6f);
+            if (Math.Abs(voice.VolumeMultiplier - wanted) > 0.0005f)
+                voice.VolumeMultiplier = wanted;
         }
 
         // True for a voice this runtime was controlling as a block sound whose emitter can no longer be resolved.

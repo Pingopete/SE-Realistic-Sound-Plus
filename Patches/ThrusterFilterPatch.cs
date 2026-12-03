@@ -39,10 +39,11 @@ namespace RealisticSoundPlus.Patches
                 bool engineAudio = IsEngineAudioEmitter(__instance);
                 if (!engineAudio)
                 {
-                    // A block sound the mod governs gets NO game filter effect. A changed effect makes the game
-                    // restart the sound (visor up/down, void <-> air), and the effect's per-frame filter write fights
-                    // the mod's own. The helmet's dulling is applied by the mod instead (Helmet Cutoff), smoothly.
-                    if (__result != MyStringHash.NullOrEmpty && V2PlayerFilterRuntime.GovernsBlockEmitter(__instance, __instance.SoundPair))
+                    // A sound the mod governs (block, character, hand tool...) gets NO game filter effect. A changed
+                    // effect makes the game restart the sound (visor up/down, void <-> air - the jetpack restarted on
+                    // both), and the effect's per-frame filter write fights the mod's own. The helmet's dulling is
+                    // applied by the mod instead (Helmet Cutoff), smoothly.
+                    if (__result != MyStringHash.NullOrEmpty && V2PlayerFilterRuntime.GovernsEmitter(__instance, __instance.SoundPair))
                         __result = MyStringHash.NullOrEmpty;
                     return;
                 }
