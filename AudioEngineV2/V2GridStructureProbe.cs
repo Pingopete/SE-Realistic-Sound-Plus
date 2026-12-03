@@ -113,6 +113,39 @@ namespace RealisticSoundPlus.AudioEngineV2
             }
         }
 
+        // The block at a cell (or null) and whether it seals, from one lookup. For callers that also need to know
+        // WHICH block it is: the sky probe's first-barrier test compares it with the block the ray starts in.
+        public static IMySlimBlock GetBlockAtCell(IMyCubeGrid grid, Vector3I cell, out bool sealing)
+        {
+            sealing = false;
+            if (grid == null)
+                return null;
+            try
+            {
+                IMySlimBlock slim = grid.GetCubeBlock(cell);
+                sealing = slim != null && IsBlockSealing(slim);
+                return slim;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // A block's subtype name (or null).
+        public static string GetSubtype(IMySlimBlock slim)
+        {
+            try
+            {
+                Sandbox.Definitions.MyCubeBlockDefinition def = slim?.BlockDefinition as Sandbox.Definitions.MyCubeBlockDefinition;
+                return def?.Id.SubtypeName;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         // Lightweight name check: is the block at this cell a window or panel? Used by the env sky-probe to boost the
         // muffle of thin sealed glazing/panels (a closed pane seals far more than its geometric thinness implies).
         public static bool IsWindowOrPanelAtCell(IMyCubeGrid grid, Vector3I cell)

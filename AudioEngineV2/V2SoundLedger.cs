@@ -1083,7 +1083,9 @@ namespace RealisticSoundPlus.AudioEngineV2
                     .B("sealed", env.SealedEstimate)
                     .S("sealedSrc", env.SealedSource)
                     .N("sealedExtra", env.SealedExtraMuffling, 3)
+                    .N("cabinSeal", env.CabinSealedExtra, 3)
                     .N("open", env.OpenFraction, 3)
+                    .N("winCov", env.WindowBoostCoverage, 2)
                     .N("aperture", env.ApertureFraction, 3)
                     .N("structOcc", env.StructuralOcclusion, 3)
                     .N("contMuff", env.ContinuousMuffling, 3)
@@ -1096,6 +1098,15 @@ namespace RealisticSoundPlus.AudioEngineV2
                     .N("windAudible", env.WindAudibility, 3)
                     .B("planetEnv", env.PlanetEnvironmentAvailable)
                     .S("mode", env.ListenerMode);
+                // Cave check (diagnostic): rock the straight-up sky ray measured (raw, before the voxel weight) vs how
+                // far below the planet's natural surface the listener is. Underground with a flat-ish surface the two
+                // should be close; vox far below depth means the sampler is missing rock that is there.
+                Json.Obj("zenith")
+                    .N("vox", env.ZenithRawVoxelMeters, 1)
+                    .N("hit", env.ZenithRayDistance, 1)
+                    .N("depth", ResolveDepthBelowSurface(listenerPosition), 1)
+                    .I("err", env.VoxelProbeErrors);
+                Json.Close();
             }
 
             Json.Close();
@@ -1145,7 +1156,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                 .S("env.lis", "listener: mode, contact source, contactLevel = continuous feet/seat coupling 0..1, inCabin = ship route kept alive by cabin air only, lagM = one-frame camera lag correction, camToChar")
                 .S("env.game", "what the game thinks: status void|ship-or-station|atmosphere (MyAtmosphereDetectorComponent), envO2/charO2, helmet, cockpit")
                 .S("env.planet", "raw planet values at the camera: airDensity (the game's own, drives thrusters/parachutes/void switch at 0.5), bodyDensity, o2Density, alt above average radius, atmAlt = height of this body's atmosphere")
-                .S("env.mod", "what the mod uses: extAtm = airDensity blended toward leadInCurve by the leadIn setting (0 = exactly the game's value), o2Room = air of the listener's own room by the game's rule (airtight room: its fill level roomFill; otherwise roomEnvO2), localAtm = interiorAir (room-based: the airtight room's fill level when inAirtightRoom, else outside air; debounced + slew-limited), effAtm (after override), pressureMuffle=1-effAtm, sealing map (open/envMuff)")
+                .S("env.mod", "what the mod uses: extAtm = airDensity blended toward leadInCurve by the leadIn setting (0 = exactly the game's value), o2Room = air of the listener's own room by the game's rule (airtight room: its fill level roomFill; otherwise roomEnvO2), localAtm = interiorAir (room-based: the airtight room's fill level when inAirtightRoom, else outside air; debounced + slew-limited), effAtm (after override), pressureMuffle=1-effAtm, sealing map (open/envMuff; winCov = dome fraction whose first barrier is a boosted window/panel)")
                 .S("ve", "voice ended: dur seconds, seen=false means shorter than a ledger tick")
                 .S("mark", "user bug marker; a capture file with the surrounding rows is in ../captures");
             Write(Json.End());
@@ -1336,6 +1347,29 @@ namespace RealisticSoundPlus.AudioEngineV2
                 return 0;
 
             return (int)Math.Round(Math.Log(hz, 2.0) * 6.0);
+        }
+
+        // Metres from the listener up to the nearest planet's NATURAL surface (its height map, which ignores digging):
+        // positive underground, negative above ground, NaN away from a planet. Diagnostic for the cave reading.
+        private static double ResolveDepthBelowSurface(Vector3D position)
+        {
+            try
+            {
+                if (position == Vector3D.Zero)
+                    return double.NaN;
+
+                MyPlanet planet = MyGamePruningStructure.GetClosestPlanet(position);
+                if (planet == null || planet.MarkedForClose)
+                    return double.NaN;
+
+                Vector3D center = planet.PositionComp.GetPosition();
+                Vector3D surface = planet.GetClosestSurfacePointGlobal(position);
+                return (surface - center).Length() - (position - center).Length();
+            }
+            catch
+            {
+                return double.NaN;
+            }
         }
     }
 }

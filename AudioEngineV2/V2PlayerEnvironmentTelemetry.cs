@@ -54,6 +54,9 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static readonly List<float> ThicknessHitDistances = new List<float>(32);
         private static readonly List<VRage.Game.ModAPI.IHitInfo> WindowPanelRayHits = new List<VRage.Game.ModAPI.IHitInfo>(16);
         private static readonly List<VRage.Game.ModAPI.IMyCubeGrid> MarchGrids = new List<VRage.Game.ModAPI.IMyCubeGrid>(4);
+        private static readonly List<float> MarchGridMinD = new List<float>(4);   // per MarchGrids entry: nearest hit (m along the ray)
+        private static readonly List<float> MarchGridMaxD = new List<float>(4);   // per MarchGrids entry: farthest hit
+        private static readonly List<VRage.Game.ModAPI.IMySlimBlock> MarchGridOriginBlock = new List<VRage.Game.ModAPI.IMySlimBlock>(4); // block the ray starts in, per grid
         private static readonly List<ThicknessInterval> _thicknessStructureMeters = new List<ThicknessInterval>(16);
         private static DateTime _lastUpdateUtc = DateTime.MinValue;
         private static DateTime _lastPressureRefreshUtc = DateTime.MinValue;
@@ -76,6 +79,13 @@ namespace RealisticSoundPlus.AudioEngineV2
         private static bool _typedCastRayDisabled;
         private static bool _loggedTypedCastRayException;
         private static bool _loggedVoxelProbeException;
+        // Diagnostics for the cave reading (2026-12-03): in the same spot of Pete's cavern, the probe measured ~140 m
+        // of rock per sky ray in clear weather and ~19 m in heavy rain after a hot reload, with this code unchanged.
+        // The straight-up ray's raw rock (before the voxel weight), its first-hit distance, and a count of voxel
+        // reads that threw, so the next visit shows whether the sampler is missing rock that is there.
+        private static float _zenithRawVoxelMeters = -1f;
+        private static float _zenithRayDistance = -1f;
+        private static long _voxelProbeErrors;
         private static string _lastOxygenDebugKey = string.Empty;
         private static DateTime _lastOxygenDebugUtc = DateTime.MinValue;
         private static List<ReverbRayDebugSample> _reverbRayDebugSamples = new List<ReverbRayDebugSample>(64);
@@ -100,6 +110,9 @@ namespace RealisticSoundPlus.AudioEngineV2
             _typedCastRayDisabled = false;
             _loggedTypedCastRayException = false;
             _loggedVoxelProbeException = false;
+            _zenithRawVoxelMeters = -1f;
+            _zenithRayDistance = -1f;
+            _voxelProbeErrors = 0L;
             _lastOxygenDebugKey = string.Empty;
             _lastOxygenDebugUtc = DateTime.MinValue;
             if (_reverbRayDebugSamples == null)
@@ -312,7 +325,7 @@ namespace RealisticSoundPlus.AudioEngineV2
                 sample.OpenFraction,
                 sample.StructuralOcclusion,
                 (sample.SealedSource ?? "none") + ":" + (sample.SealedEstimate ? "Y" : "N"),
-                sample.SealedEstimate ? sample.SealedExtraMuffling : 0f,
+                Math.Max(sample.SealedEstimate ? sample.SealedExtraMuffling : 0f, sample.CabinSealedExtra),
                 sample.LocalAtmosphere,
                 sample.OpenRays,
                 sample.RaysCast,
@@ -525,7 +538,18 @@ namespace RealisticSoundPlus.AudioEngineV2
             bool oxygenSealed = oxygenProbe.RoomPresent && oxygenProbe.RoomAirtight;
             bool sealedEstimate = oxygenSealed;
             string sealedSource = oxygenSealed ? "oxygen-room" : "none";
-            float sealedExtra = sealedEstimate ? settings.PlayerFilterEnvironmentSealedFactor : 0f;
+            // Enclosed cockpit, first person (Pete's log 2026-12-03, heavy rain): the sky rays start INSIDE the
+            // cockpit block, and a ray never registers the shape it starts in, so the canopy over your head is
+            // invisible to them (49 of 87 open, rain filtered at only 5 kHz). The game treats an enclosed
+            // (IsPressurized) cockpit as a sealed cabin, so the env bed gets the sealed-room amount, faded in by the
+            // cockpit-cabin blend (eased over ~0.25 s, so a 1st/3rd person switch glides). Only this muffle takes it:
+            // SealedEstimate stays the oxygen-room fact that block and engine sounds compare rooms with - a cockpit
+            // is not a room, and those sounds already see the canopy (their rays arrive from outside it).
+            float cockpitCabin = Clamp01(V2PlayerFilterRuntime.TryGetCockpitCabin(settings, out _, out _, out _));
+            float cabinSealedExtra = Clamp01(settings.PlayerFilterEnvironmentSealedFactor) * cockpitCabin;
+            float sealedExtra = Math.Max(sealedEstimate ? settings.PlayerFilterEnvironmentSealedFactor : 0f, cabinSealedExtra);
+            if (!oxygenSealed && cabinSealedExtra > 0.001f)
+                sealedSource = "cockpit";
             // Base wind muffle from structure occlusion + the pressurised-room seal. The window/panel muffle boost is
             // now folded directly into each ray's transmission (it thickens window/panel hits BEFORE exp(-d/scale)),
             // so it already lives inside structuralOcclusion above - no separate dome-coverage leak term is applied
@@ -560,6 +584,11 @@ namespace RealisticSoundPlus.AudioEngineV2
                 SealedEstimate = sealedEstimate,
                 SealedSource = sealedSource,
                 SealedExtraMuffling = settings.PlayerFilterEnvironmentSealedFactor,
+                CabinSealedExtra = cabinSealedExtra,
+                WindowBoostCoverage = thinSealedCoverage,
+                ZenithRawVoxelMeters = _zenithRawVoxelMeters,
+                ZenithRayDistance = _zenithRayDistance,
+                VoxelProbeErrors = _voxelProbeErrors,
                 FinalMuffling = finalMuffling,
                 WindExposure = windExposure,
                 WindAudibility = Clamp01(localAtmosphere * windExposure),
@@ -1526,6 +1555,12 @@ namespace RealisticSoundPlus.AudioEngineV2
                 Vector3D dir = right * lp.X + forward * lp.Y + up * lp.Z;
                 RollingRaySample s = TraceRollingDirection(position, dir, up, SphereRayWeight, rayLength, thicknessScale, voxelWeight, includeEnv, now);
                 MergeEnvCell(ref _envMap[idx], s, alpha, includeEnv);
+                if (idx == 0)
+                {
+                    // Cell 0 of the lattice is the one nearest straight up (diagnostic only, see _zenithRawVoxelMeters).
+                    _zenithRawVoxelMeters = s.RawVoxelMeters;
+                    _zenithRayDistance = s.RayAvailable && s.RayHit ? s.RayDistance : -1f;
+                }
 
                 // Reverb / debug feed from the freshly-traced rays only (raw distances, raysPerUpdate per
                 // update) to match the old per-ray cardinality, so the reverb percentile distribution is not
@@ -1808,6 +1843,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             float voxelMeters = rawVoxelMeters * voxelWeight * EnvironmentVoxelMeterScale;
             float voxelThreshold = Math.Max(EnvironmentVoxelMinBlockedMeters, thicknessScale * 0.20f);
             bool voxelHit = voxelMeters > voxelThreshold;
+            sample.RawVoxelMeters = rawVoxelMeters;
             if (!rayAvailable && !voxelHit)
                 return sample;
 
@@ -1820,7 +1856,11 @@ namespace RealisticSoundPlus.AudioEngineV2
                 return sample;
             }
 
-            float structuralMeters = hit ? EstimateBlockedLength(from, to, 1.0f, 48) : 0f;
+            RealisticSoundPlusSettings rollSettings = SettingsManager.Current;
+            float windowBoost = rollSettings != null ? rollSettings.PlayerEnvWindowPanelBoost : 0f;
+            bool windowBoostOn = hit && windowBoost > 0f;
+            string firstBarrier = null;
+            float structuralMeters = hit ? EstimateBlockedLength(from, to, 1.0f, 48, true, windowBoostOn, out firstBarrier) : 0f;
             float blockedMeters = structuralMeters;
             if (voxelHit)
                 blockedMeters += voxelMeters;
@@ -1829,27 +1869,25 @@ namespace RealisticSoundPlus.AudioEngineV2
                 blockedMeters = hit ? Math.Max(MinStructuralHitThicknessMeters, thicknessScale) : voxelMeters;
 
             sample.BlockedMeters = blockedMeters;
-            RealisticSoundPlusSettings rollSettings = SettingsManager.Current;
 
             // Window/panel muffle boost (replaces the old thin-sealed-shell leak). A closed window/panel is
             // geometrically THIN, so exp(-thickness/scale) would read it as leaky - but it is a continuous sealed
-            // pane that blocks far more wind than its depth implies. When this ray's first grid hit is a window/panel
+            // pane that blocks far more wind than its depth implies. When this ray's first barrier is a window/panel
             // block, multiply its measured thickness BEFORE the transmission so it muffles like a real pane. Boost 0
-            // = true measured thickness (no change); higher = thicker = more muffle. Only does the (lightweight)
-            // first-hit block-name check on rays that actually HIT and only while the boost is engaged, so there is
-            // no added cost at the default (0) and at most one first-hit resolution per hit ray otherwise.
+            // = true measured thickness (no change); higher = thicker = more muffle. The first barrier comes from the
+            // depth scan itself (nearest first, skipping non-solid furniture and the block the ray starts in), so a
+            // seat, catwalk or railing between the head and a window no longer hides it (a SOLID block in front still
+            // does - it is then the barrier), and no extra raycast is spent.
             float effectiveThickness = blockedMeters;
-            float windowBoost = rollSettings != null ? rollSettings.PlayerEnvWindowPanelBoost : 0f;
-            if (hit && windowBoost > 0f)
+            if (windowBoostOn)
             {
                 if (_envWpProbed < long.MaxValue) _envWpProbed++;
-                bool isWindowPanel = TryRayHitsWindowOrPanel(from, to, out string wpSubtype);
-                if (!string.IsNullOrEmpty(wpSubtype))
+                if (!string.IsNullOrEmpty(firstBarrier))
                 {
                     if (_envWpGridHit < long.MaxValue) _envWpGridHit++;
-                    _envWpLastSubtype = wpSubtype;
+                    _envWpLastSubtype = firstBarrier;
                 }
-                if (isWindowPanel)
+                if (V2GridStructureProbe.IsWindowOrPanelSubtype(firstBarrier))
                 {
                     effectiveThickness = blockedMeters * (1f + windowBoost);
                     sample.ThinSeal01 = 1f; // diagnostic: dome fraction that is a boosted window/panel face (tscov)
@@ -2083,8 +2121,17 @@ namespace RealisticSoundPlus.AudioEngineV2
         // crosses and the structure span (so we march just the span, not the whole ray); depth itself comes from the
         // cell traversal, so it is correct regardless of how Havok reports hits. Non-sealing cells (gratings/
         // catwalks/open doors) are skipped, consistent with the rest of the occlusion model.
-        private static float EstimateGridBlockedLengthMarched(Vector3D from, Vector3D to)
+        //
+        // padPerGrid (sky probe): pad the span around each grid's own hits by that grid's own cell size (see
+        // EstimateBlockedLength). Off = the original shared padding by the smallest cell on the ray.
+        // findFirstBarrier (sky probe, window/panel boost): firstBarrierSubtype = the first block the ray ENTERS,
+        // nearest first, that is solid OR named window/panel. Many windows and armour panels are flagged not airtight
+        // (barred windows, half/side panels), so they count as barriers by name even though they add no depth.
+        // Skipped: non-solid furniture (seats, catwalks, railings) and the block the ray starts in, which physics
+        // never reports either. Null when nothing qualifies.
+        private static float EstimateGridBlockedLengthMarched(Vector3D from, Vector3D to, bool padPerGrid, bool findFirstBarrier, out string firstBarrierSubtype)
         {
+            firstBarrierSubtype = null;
             try
             {
                 if (MyAPIGateway.Physics == null)
@@ -2108,6 +2155,8 @@ namespace RealisticSoundPlus.AudioEngineV2
                 }
 
                 MarchGrids.Clear();
+                MarchGridMinD.Clear();
+                MarchGridMaxD.Clear();
                 float minD = rayLen, maxD = 0f, gridSizeMin = 2.5f;
                 for (int i = 0; i < rawHits; i++)
                 {
@@ -2115,13 +2164,21 @@ namespace RealisticSoundPlus.AudioEngineV2
                     VRage.Game.ModAPI.IMyCubeGrid grid = h?.HitEntity as VRage.Game.ModAPI.IMyCubeGrid;
                     if (grid == null)
                         continue;
-                    if (!MarchGrids.Contains(grid))
+                    float d = Clamp((float)(Vector3D.Dot(h.Position - from, ray) / rayLenSq * rayLen), 0f, rayLen);
+                    int gi = MarchGrids.IndexOf(grid);
+                    if (gi < 0)
                     {
                         MarchGrids.Add(grid);
+                        MarchGridMinD.Add(d);
+                        MarchGridMaxD.Add(d);
                         if (grid.GridSize > 0.1f && grid.GridSize < gridSizeMin)
                             gridSizeMin = grid.GridSize;
                     }
-                    float d = Clamp((float)(Vector3D.Dot(h.Position - from, ray) / rayLenSq * rayLen), 0f, rayLen);
+                    else
+                    {
+                        if (d < MarchGridMinD[gi]) MarchGridMinD[gi] = d;
+                        if (d > MarchGridMaxD[gi]) MarchGridMaxD[gi] = d;
+                    }
                     if (d < minD) minD = d;
                     if (d > maxD) maxD = d;
                 }
@@ -2135,8 +2192,30 @@ namespace RealisticSoundPlus.AudioEngineV2
                 }
 
                 // March just the structure span (first->last grid hit, padded one cell each side).
-                float startD = Math.Max(0f, minD - gridSizeMin);
-                float endD = Math.Min(rayLen, maxD + gridSizeMin);
+                float startD, endD;
+                if (padPerGrid)
+                {
+                    // Havok reports about one entry hit per grid, so the wall behind a grid's hit is found by scanning
+                    // one cell of THAT grid past it. Same cell-size rule as the shared padding (vanilla 0.5 / 2.5 m,
+                    // anything else 2.5), so a ray whose grids share one cell size scans exactly the span it did before.
+                    startD = rayLen;
+                    endD = 0f;
+                    for (int g = 0; g < MarchGrids.Count; g++)
+                    {
+                        float gridSize = MarchGrids[g].GridSize;
+                        float cell = gridSize > 0.1f && gridSize < 2.5f ? gridSize : 2.5f;
+                        startD = Math.Min(startD, MarchGridMinD[g] - cell);
+                        endD = Math.Max(endD, MarchGridMaxD[g] + cell);
+                    }
+                    startD = Math.Max(0f, startD);
+                    endD = Math.Min(rayLen, endD);
+                }
+                else
+                {
+                    startD = Math.Max(0f, minD - gridSizeMin);
+                    endD = Math.Min(rayLen, maxD + gridSizeMin);
+                }
+
                 float span = endD - startD;
                 if (span <= 0.01f)
                 {
@@ -2148,19 +2227,54 @@ namespace RealisticSoundPlus.AudioEngineV2
                 int steps = Math.Min(400, Math.Max(1, (int)Math.Ceiling(span / step)));
                 step = span / steps;
 
+                bool barrierFound = !findFirstBarrier;
+                if (findFirstBarrier)
+                {
+                    MarchGridOriginBlock.Clear();
+                    for (int g = 0; g < MarchGrids.Count; g++)
+                        MarchGridOriginBlock.Add(V2GridStructureProbe.GetBlockAtCell(MarchGrids[g], MarchGrids[g].WorldToGridInteger(from), out _));
+                }
+
                 float solid = 0f;
                 for (int s = 0; s <= steps; s++)
                 {
                     Vector3D p = from + dir * (startD + step * s);
+                    bool solidHere = false;
                     for (int g = 0; g < MarchGrids.Count; g++)
                     {
                         VRage.Game.ModAPI.IMyCubeGrid grid = MarchGrids[g];
-                        if (V2GridStructureProbe.IsSealingBlockAtCell(grid, grid.WorldToGridInteger(p)))
+                        Vector3I cellAtP = grid.WorldToGridInteger(p);
+                        if (barrierFound)
                         {
-                            solid += step;
-                            break; // one sealing grid at this point is enough
+                            if (V2GridStructureProbe.IsSealingBlockAtCell(grid, cellAtP))
+                            {
+                                solidHere = true;
+                                break; // one sealing grid at this point is enough
+                            }
+                            continue;
+                        }
+
+                        // Still looking for the first barrier: resolve the block itself (one lookup, same as the
+                        // sealing test) so non-solid windows/panels count by name and the start block is skipped.
+                        VRage.Game.ModAPI.IMySlimBlock block = V2GridStructureProbe.GetBlockAtCell(grid, cellAtP, out bool sealing);
+                        if (block != null && !ReferenceEquals(block, MarchGridOriginBlock[g]))
+                        {
+                            string subtype = V2GridStructureProbe.GetSubtype(block);
+                            if (sealing || V2GridStructureProbe.IsWindowOrPanelSubtype(subtype))
+                            {
+                                barrierFound = true;
+                                firstBarrierSubtype = subtype;
+                            }
+                        }
+                        if (sealing)
+                        {
+                            solidHere = true;
+                            if (barrierFound)
+                                break;
                         }
                     }
+                    if (solidHere)
+                        solid += step;
                 }
 
                 solid = Math.Min(solid, rayLen);
@@ -2175,6 +2289,18 @@ namespace RealisticSoundPlus.AudioEngineV2
 
         public static float EstimateBlockedLength(Vector3D from, Vector3D to, float segmentLength, int maxSegments)
         {
+            return EstimateBlockedLength(from, to, segmentLength, maxSegments, false, false, out _);
+        }
+
+        // skyProbe = the env sky probe's variant. Block-sound occlusion keeps the call above, deliberately unchanged.
+        //  - Pads the cell scan around EACH grid's hits by that grid's own cell size, instead of padding every grid
+        //    by the smallest cell on the ray. With the shared padding, a small grid on the ray (a seat, a rotor
+        //    subgrid, a parked small ship) cut each large wall's measured depth to ~0.5 m.
+        //  - findFirstBarrier reports the first barrier the ray ENTERS, nearest first (see the march). It is reported
+        //    even when the depth itself falls back to the hit list below.
+        private static float EstimateBlockedLength(Vector3D from, Vector3D to, float segmentLength, int maxSegments, bool skyProbe, bool findFirstBarrier, out string firstBarrierSubtype)
+        {
+            firstBarrierSubtype = null;
             Vector3D path = to - from;
             double length = path.Length();
             if (length <= 0.05)
@@ -2183,7 +2309,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             // Primary: walk the grid cells the ray crosses and sum the path length through SEALING cells = the true
             // wall depth. Independent of how many physics hits Havok reports per body, so a 1m wall reads ~1m instead
             // of collapsing to the 0.08m entry-only floor (which made the sky tiles stay green until scale hit 0.1).
-            float marched = EstimateGridBlockedLengthMarched(from, to);
+            float marched = EstimateGridBlockedLengthMarched(from, to, skyProbe, findFirstBarrier, out firstBarrierSubtype);
             if (marched > 0.001f)
                 return marched;
 
@@ -2353,6 +2479,8 @@ namespace RealisticSoundPlus.AudioEngineV2
             }
             catch (Exception ex)
             {
+                if (_voxelProbeErrors < long.MaxValue)
+                    _voxelProbeErrors++;
                 if (!_loggedVoxelProbeException)
                 {
                     _loggedVoxelProbeException = true;
@@ -2386,6 +2514,8 @@ namespace RealisticSoundPlus.AudioEngineV2
             }
             catch
             {
+                if (_voxelProbeErrors < long.MaxValue)
+                    _voxelProbeErrors++;
                 return false;
             }
         }
@@ -2916,6 +3046,8 @@ namespace RealisticSoundPlus.AudioEngineV2
         // physics raycast everything blocks against (so it sees whatever grid actually stopped the ray), not the
         // single pre-guessed grid in TryGetFirstGridHitFace (which silently misses other grids - the reason the old
         // thin-seal never fired, tscov=0). `subtype` returns the first named grid block hit, for diagnostics.
+        // Used by block-sound occlusion; the sky probe takes its first barrier from the depth scan instead
+        // (EstimateGridBlockedLengthMarched, findFirstBarrier).
         internal static bool TryRayHitsWindowOrPanel(Vector3D from, Vector3D to, out string subtype)
         {
             subtype = null;
@@ -3439,6 +3571,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             public float ThinSeal01;     // 1 when this direction's first face is a thin sealed face, else 0
             public float BlockedMeters;
             public float VoxelMeters;
+            public float RawVoxelMeters; // rock along the ray before the voxel weight (diagnostic)
             public Vector3D DebugFrom;
             public Vector3D DebugTo;
         }

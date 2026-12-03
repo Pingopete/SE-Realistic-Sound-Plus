@@ -317,6 +317,7 @@ namespace RealisticSoundPlus.AudioEngineV2
             {
                 if (IsLiveCustomFilterTarget(emitter))
                 {
+                    V2PlayerFilterRuntime.ReleaseVoiceLevelControl(voice);
                     string subtype = AudioEngineV2Runtime.GetEngineFilterEffectSubtype(emitter);
                     if (IsCustomFilterSubtype(subtype))
                         return TryApplyLiveCustomFilter(voice, subtype, settings, emitter);

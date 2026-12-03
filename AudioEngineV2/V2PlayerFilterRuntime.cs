@@ -1029,9 +1029,15 @@ namespace RealisticSoundPlus.AudioEngineV2
 
             if (VoiceGains.TryGetValue(voice, out VoiceGainBox gainBox))
             {
+                // The game's base only means something while the mod was holding a gain on top of it. Voices are
+                // pooled: a voice that last carried a character sound (game base 1) and now carries a thruster layer
+                // kept that base, and this ran on it every pass - writing x1 over the layer's own level (x0.01-x0.45)
+                // until the layer's next write a frame later. That was the idle-engine clicking of 2026-12-03.
+                bool wasControlling = gainBox.Gain >= 0f;
                 gainBox.Gain = -1f;   // released: the game's own writes pass straight through again
-                if (gainBox.GameBase >= 0f)
+                if (wasControlling && gainBox.GameBase >= 0f)
                     BaseVoiceMultipliers[voice] = gainBox.GameBase;
+                gainBox.GameBase = -1f;
             }
 
             if (BaseVoiceMultipliers.TryGetValue(voice, out float baseMultiplier) && voice.IsValid)
@@ -1623,8 +1629,14 @@ namespace RealisticSoundPlus.AudioEngineV2
                 return;
 
             VoiceBindMarks.GetOrCreateValue(voice).BoundTicks = DateTime.UtcNow.Ticks;
-            // Voices are pooled: a new sound on this voice must not inherit the last one's level control.
-            if (VoiceGains.TryGetValue(voice, out VoiceGainBox gainBox))
+            ReleaseVoiceLevelControl(voice);
+        }
+
+        // Voices are pooled: a new sound on this voice must not inherit the last one's level control. Also called for
+        // voices this runtime never controls (the thruster layers), which is where the stale value did its damage.
+        internal static void ReleaseVoiceLevelControl(IMySourceVoice voice)
+        {
+            if (voice != null && VoiceGains.TryGetValue(voice, out VoiceGainBox gainBox))
             {
                 gainBox.Gain = -1f;
                 gainBox.GameBase = -1f;

@@ -25,6 +25,11 @@ namespace RealisticSoundPlus.AudioEngineV2
         public bool SealedEstimate;
         public string SealedSource;
         public float SealedExtraMuffling;
+        public float CabinSealedExtra;       // enclosed-cockpit share of the sealed term actually applied (0..factor)
+        public float WindowBoostCoverage;    // fraction of the sky dome whose first barrier is a boosted window/panel
+        public float ZenithRawVoxelMeters;   // diagnostic: rock along the straight-up sky ray, before the voxel weight
+        public float ZenithRayDistance;      // diagnostic: that ray's first physics hit, -1 if none
+        public long VoxelProbeErrors;        // diagnostic: voxel reads that threw since load
         public float FinalMuffling;
         public float WindExposure;
         public float WindAudibility;
